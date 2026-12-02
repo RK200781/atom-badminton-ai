@@ -95,10 +95,17 @@ SOLVE_TOO_FAR = "too_far"    # 一番遠くまで飛ぶ角度でも届かない 
 SOLVE_TOO_NEAR = "too_near"  # 一番低い角度でも飛びすぎる → その角度で撃つ
 
 
-def elevation_for_distance(distance_cm: float, speed_ms: float) -> Tuple[float, str]:
+ARC_LOW = "low"     # 低い弾道(ドライブのような球)
+ARC_HIGH = "high"   # 高い弾道(ロブ・クリアのような球)
+ARC_LABELS = {ARC_LOW: "低い弾道(ドライブ)", ARC_HIGH: "高い弾道(ロブ)"}
+
+
+def elevation_for_distance(distance_cm: float, speed_ms: float, arc: str = ARC_LOW) -> Tuple[float, str]:
     """飛距離が distance_cm になる上向きの角度 [deg] と、結果の種類を返す。
 
-    同じ飛距離になる角度は低い弾道と高い弾道の2つあるが、低い方(届くまでが速い)を使う。
+    同じ飛距離になる角度は低い弾道と高い弾道の2つある。arc で選ぶ(既定は低い方。届くまでが速い)。
+    高い弾道は、一番遠くまで飛ぶ角度より上の角度を使う。届かないときはどちらも一番遠くまで飛ぶ角度、
+    近すぎるときは低い弾道なら一番低い角度、高い弾道なら一番高い角度を返す。
     """
     angles, ranges = range_table(speed_ms)
     valid = ~np.isnan(ranges)
@@ -106,6 +113,17 @@ def elevation_for_distance(distance_cm: float, speed_ms: float) -> Tuple[float, 
         return float(angles[-1]), SOLVE_TOO_FAR
     angles, ranges = angles[valid], ranges[valid]
     peak = int(np.argmax(ranges))
+    if arc == ARC_HIGH:
+        # 高い弾道の側は、角度が上がるほど近くに落ちる → 角度を逆順に並べると単調増加になる
+        high_angles, high_ranges = angles[peak:][::-1], ranges[peak:][::-1]
+        high_ranges = np.maximum.accumulate(high_ranges)
+        if distance_cm > high_ranges[-1]:
+            return float(high_angles[-1]), SOLVE_TOO_FAR
+        if distance_cm < high_ranges[0]:
+            return float(high_angles[0]), SOLVE_TOO_NEAR
+        return float(np.interp(distance_cm, high_ranges, high_angles)), SOLVE_OK
+    if arc != ARC_LOW:
+        raise ValueError(f"弾道は {ARC_LOW} か {ARC_HIGH}: {arc}")
     low_angles, low_ranges = angles[:peak + 1], ranges[:peak + 1]
     # 低い弾道の側は、角度が上がるほど遠くへ飛ぶ(単調増加)
     low_ranges = np.maximum.accumulate(low_ranges)
@@ -140,6 +158,66 @@ def fit_speed(elevations_deg: Sequence[float], distances_cm: Sequence[float],
         r = ranges_cm(el, v)
         r = np.where(np.isnan(r), 0.0, r)
         return float(np.sum((r - d) ** 2))
+
+    ratio = (math.sqrt(5) - 1) / 2
+    a, b = lo, hi
+    c, e = b - ratio * (b - a), a + ratio * (b - a)
+    fc, fe = cost(c), cost(e)
+    for _ in range(iterations):
+        if fc < fe:
+            b, e, fe = e, c, fc
+            c = b - ratio * (b - a)
+            fc = cost(c)
+        else:
+            a, c, fc = c, e, fe
+            e = a + ratio * (b - a)
+            fe = cost(e)
+    return (a + b) / 2
+
+
+def fit_speed_mixed(numeric, ordinal, prior_ms: float, bounds=None, iterations: int = 40,
+                    ok_cm: Optional[float] = None, prior_weight: Optional[float] = None) -> float:
+    """数字のある結果とキー入力の結果を合わせて、発射の速さ [m/s] を探す。
+
+    numeric: (上向きの角度, 実際の距離 [cm], その距離を測った高さ [cm]) の列。
+             文章の入力は床(MANUAL_LABEL_HEIGHT_CM)、自動判定は取った高さ(CATCH_HEIGHT_CM)。
+    ordinal: (上向きの角度, 人の立ち位置までの距離 [cm], "short" / "ok" / "long") の列(キー入力)。
+             short は「立ち位置より ok_cm 以上手前」、ok は「±ok_cm 以内」、long は「ok_cm 以上奥」になる速さを求める。
+    数字の結果は誤差の2乗、キー入力は条件からはみ出した分の2乗を足し、さらに prior_ms(初期値)からの差の2乗に
+    小さな重みを掛けて足したものが最小になる速さを選ぶ(キー入力だけだと合う速さに幅があるので、
+    その中で初期値に一番近いものを選ぶため)。
+    """
+    lo, hi = bounds or config.LAUNCH_SPEED_FIT_RANGE_MS
+    ok_cm = config.QUICK_LABEL_OK_CM if ok_cm is None else ok_cm
+    w = config.LEARN_PRIOR_WEIGHT if prior_weight is None else prior_weight
+    groups = {}
+    for el, d, h in numeric:
+        groups.setdefault(float(h), ([], []))
+        groups[float(h)][0].append(el)
+        groups[float(h)][1].append(d)
+    groups = {h: (np.asarray(e, dtype=float), np.asarray(d, dtype=float)) for h, (e, d) in groups.items()}
+    o_el = np.asarray([o[0] for o in ordinal], dtype=float)
+    o_target = np.asarray([o[1] for o in ordinal], dtype=float)
+    o_kind = [o[2] for o in ordinal]
+
+    def cost(v):
+        total = w * (v - prior_ms) ** 2
+        for h, (el, d) in groups.items():
+            r = ranges_cm(el, v, target_height_cm=h)
+            r = np.where(np.isnan(r), 0.0, r)
+            total += float(np.sum((r - d) ** 2))
+        if len(o_el):
+            r = ranges_cm(o_el, v)
+            r = np.where(np.isnan(r), 0.0, r)
+            for ri, target, kind in zip(r, o_target, o_kind):
+                if kind == "short":
+                    over = ri - (target - ok_cm)
+                elif kind == "long":
+                    over = (target + ok_cm) - ri
+                else:
+                    over = abs(ri - target) - ok_cm
+                total += max(0.0, float(over)) ** 2
+        return total
 
     ratio = (math.sqrt(5) - 1) / 2
     a, b = lo, hi

@@ -11,10 +11,14 @@
 手動版(main.py)のキー操作はすべてそのまま使える。追加のキー:
     M        自動狙い オン/オフ(人に向けて yaw・pitch を合わせる)
     F        自動発射 オン/オフ(自動狙いがオンのときだけ。人が止まっていて狙いが合ったら撃つ)
+    H        弾道 低い(ドライブ)⇔ 高い(ロブ)
+    Z/X/C    直前の発射の結果:足りない / ちょうど / 超えた
 W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。スペース(停止)で自動狙い・自動発射とも切れる。
 
-発射の結果は、このプログラムを起動した**ターミナル**に打って Enter(例:「1m足りない」「右に30cm」)。
-「help」で入力の例が出る。記録は shots/shots_<セッション>.csv(Git で共有する)、録画は shots/session_<セッション>.mp4。
+発射の結果は自動で判定する:受け手が飛んできたシャトルを取りに行くと、撃った時の立ち位置から
+取った位置までの差を結果として学習する。見送ったときなどは Z/X/C キーで直すか、
+このプログラムを起動した**ターミナル**に文章を打って Enter(例:「1m足りない」「右に30cm」)。
+人の入力が自動判定より優先される。「help」で入力の例が出る。記録は shots/shots_<セッション>.csv(Git で共有する)、録画は shots/session_<セッション>.mp4。
 """
 
 import argparse
@@ -31,6 +35,7 @@ import cv2
 import config
 import main as manual
 from auto_controller import AutoController, AutoStatus
+from ballistics import ARC_LABELS
 from camera import CameraError
 from feedback import HELP_TEXT
 from session_video import SessionVideo
@@ -85,7 +90,8 @@ class AutoScreen(manual.Screen):
 
     def _footer_lines(self):
         return [
-            ("M:自動狙い オン/オフ  F:自動発射 オン/オフ  (W/A/S/D で自動狙いは切れる)", GRAY),
+            ("M:自動狙い オン/オフ  F:自動発射 オン/オフ  H:弾道 低い/高い  (W/A/S/D で自動狙いは切れる)", GRAY),
+            ("結果: 受け手が取りに行けば自動判定  Z:足りない X:ちょうど C:超えた(見送ったとき)", GRAY),
             ("1:発射  2/3/4:強さ 弱/中/強  5:ローラー停止  W/S:pitch -/+  A/D:yaw -/+", GRAY),
             ("スペース:停止  R:モーター再開  Q:終了   結果はターミナルに入力(help で例)", GRAY),
         ]
@@ -96,8 +102,8 @@ class AutoScreen(manual.Screen):
         if a is None:
             return lines
         lines.append(("", WHITE))
-        lines.append((f"自動狙い: {'オン' if a.aim_enabled else 'オフ'}   自動発射: {'オン' if a.fire_enabled else 'オフ'}",
-                      GREEN if a.aim_enabled else WHITE))
+        lines.append((f"自動狙い: {'オン' if a.aim_enabled else 'オフ'}   自動発射: {'オン' if a.fire_enabled else 'オフ'}"
+                      f"   弾道: {ARC_LABELS[a.arc]}", GREEN if a.aim_enabled else WHITE))
         sol = a.solution
         if a.person is None:
             age = "" if a.person_age_sec is None else f"({a.person_age_sec:.0f} 秒前から)"
@@ -121,9 +127,13 @@ class AutoScreen(manual.Screen):
         lines.append((f"  学習: {a.model_text}", GRAY))
         lines.append((f"  録画: {a.video_name or 'していません'}", GRAY))
         for shot in reversed(a.recent_shots):
-            result = shot.feedback_text or "(結果をまだ入力していません)"
-            lines.append((f"  #{shot.shot_id} 強さ{shot.speed} pitch {shot.pitch_deg:+.1f}° → {result}",
-                          WHITE if shot.feedback_text else YELLOW))
+            if shot.shot_id in a.judging_ids:
+                result, color = "(受け手の動きを見て判定中…)", GRAY
+            else:
+                result = shot.result_text()
+                color = WHITE if shot.label_source() is not None else YELLOW
+                result = result or "(結果がありません。Z/X/C キーか文章で入力)"
+            lines.append((f"  #{shot.shot_id} 強さ{shot.speed} pitch {shot.pitch_deg:+.1f}° → {result}", color))
         return lines
 
 
@@ -132,7 +142,8 @@ def draw_auto_overlay(frame, a: AutoStatus):
     if frame is None or a is None:
         return frame
     frame = frame.copy()
-    text = f"AUTO AIM {'ON' if a.aim_enabled else 'OFF'}  AUTO FIRE {'ON' if a.fire_enabled else 'OFF'}"
+    text = (f"AUTO AIM {'ON' if a.aim_enabled else 'OFF'}  AUTO FIRE {'ON' if a.fire_enabled else 'OFF'}"
+            f"  ARC {a.arc.upper()}")
     if a.video_name:
         text += "  REC"
     cv2.putText(frame, text, (10, frame.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
@@ -147,6 +158,9 @@ def draw_auto_overlay(frame, a: AutoStatus):
 # キー操作
 # ============================================================
 
+QUICK_KEYS = {"z": "short", "x": "ok", "c": "long"}
+
+
 def handle_auto_key(controller: AutoController, launcher, key: int):
     if key < 0 or key == 255:
         return None
@@ -157,8 +171,14 @@ def handle_auto_key(controller: AutoController, launcher, key: int):
     if ch == "f":
         controller.toggle_fire()
         return None
+    if ch == "h":
+        controller.toggle_arc()
+        return None
     if ch == "1":
         controller.fire("key")   # 記録を残すため、launcher.fire() を直接呼ばない
+        return None
+    if ch in QUICK_KEYS:
+        controller.quick_label(QUICK_KEYS[ch])
         return None
     if ch in ("w", "a", "s", "d"):
         controller.disable("手で向きを変えたため")
@@ -251,6 +271,10 @@ def main(argv=None) -> int:
         exit_code = 1
     finally:
         controller.disable("終了するため")
+        try:
+            controller.finish()
+        except Exception as e:
+            log.error("自動判定の終了処理でエラー: %s", e)
         launcher.shutdown()
         if camera_worker is not None:
             try:

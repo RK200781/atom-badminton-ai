@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 自動版の中心:人の立ち位置に向けて狙い、(オンなら)自動で発射し、発射ごとに記録して、
-ターミナルで入力された結果から学習し直す。
+結果から学習し直す。結果は3通り(学習ではこの順に優先):
+  - ターミナルに入力した文章(「1m足りない」など)
+  - キー入力(Z:足りない / X:ちょうど / C:超えた)
+  - 自動判定:撃った後、受け手が取りに行った位置をカメラで追い、撃った時の立ち位置との差を結果にする
+    (catch_label.py。撃ってから AUTO_LABEL_WINDOW_SEC 後、または次の発射のときに判定する)
 
 main ループ(auto_main.py)から UI の周期ごとに tick() を呼ぶ。モーターや Arduino への指令は
 手動版と同じ Launcher(aim / fire)を通すので、手動版の安全の仕組み(発射の条件、停止、可動範囲)はそのまま効く。
@@ -16,10 +20,12 @@ import time
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+import ballistics
 import config
 from aiming import AimModel, AimSolution
+from catch_label import estimate_catch
 from feedback import HELP_TEXT, parse_command
-from shots import Shot, ShotLog
+from shots import QUICK_LABEL_TEXT, Shot, ShotLog
 
 log = logging.getLogger("launcher.auto")
 
@@ -36,6 +42,7 @@ REASON_MOTORS_STOPPED = "モーターの保持ループが止まっています"
 class AutoStatus:
     aim_enabled: bool
     fire_enabled: bool
+    arc: str                             # 弾道 "low" / "high"
     person: Optional[tuple]              # ならした立ち位置 (X, Z) [cm]。見失っていれば None
     person_age_sec: Optional[float]      # 最後に人を見てからの秒数
     solution: Optional[AimSolution]
@@ -45,6 +52,16 @@ class AutoStatus:
     model_text: str
     video_name: Optional[str]
     recent_shots: List[Shot] = field(default_factory=list)
+    judging_ids: List[int] = field(default_factory=list)   # 自動判定の途中の発射の番号
+
+
+@dataclass
+class _PendingCatch:
+    """撃った後、受け手の立ち位置を集めている発射(自動判定の途中)。"""
+    shot: Shot
+    t_fire: float
+    baseline: tuple                       # 撃った時の立ち位置 (X, Z)
+    samples: list = field(default_factory=list)   # (時刻, X, Z)
 
 
 class AutoController:
@@ -58,6 +75,7 @@ class AutoController:
         self._clock = clock
         self.aim_enabled = False
         self.fire_enabled = False
+        self.arc = config.AIM_ARC_DEFAULT
         self._history = collections.deque()   # (時刻, X, Z)
         self._last_person_ts = None
         self._last_method = ""
@@ -65,6 +83,7 @@ class AutoController:
         self._last_fire = None
         self._solution: Optional[AimSolution] = None
         self._smoothed = None
+        self._pending: List[_PendingCatch] = []
         self.model.learn(self.shot_log.all())
         log.info("学習した値: %s", self.model.describe())
 
@@ -83,6 +102,11 @@ class AutoController:
         self.fire_enabled = not self.fire_enabled
         log.info("自動発射: %s", "オン" if self.fire_enabled else "オフ")
 
+    def toggle_arc(self) -> None:
+        """弾道を 低い(ドライブ)⇔ 高い(ロブ)で切り替える。自動狙いがオンなら、すぐに狙い直す。"""
+        self.arc = ballistics.ARC_HIGH if self.arc == ballistics.ARC_LOW else ballistics.ARC_LOW
+        log.info("弾道: %s", ballistics.ARC_LABELS[self.arc])
+
     def disable(self, why: str) -> None:
         if self.aim_enabled or self.fire_enabled:
             self.aim_enabled = self.fire_enabled = False
@@ -96,6 +120,8 @@ class AutoController:
             self._last_seen = now
             self._last_method = person.method
             self._history.append((now, person.X, person.Z))
+            for p in self._pending:
+                p.samples.append((now, person.X, person.Z))
         keep = max(config.PERSON_SMOOTHING_SEC, config.AUTO_FIRE_STABLE_SEC) + 0.5
         while self._history and now - self._history[0][0] > keep:
             self._history.popleft()
@@ -125,9 +151,10 @@ class AutoController:
         """person: カメラの最新の立ち位置(PersonObservation。古い・無いときは None)。"""
         now = self._clock()
         self._update_person(person, now)
+        self._judge_pending(now)
         status = self.launcher.status()
         speed = status.feeder.speed
-        self._solution = self.model.solve(*self._smoothed, speed) if self._smoothed else None
+        self._solution = self.model.solve(*self._smoothed, speed, self.arc) if self._smoothed else None
 
         sol = self._solution
         if self.aim_enabled and sol is not None and status.motors.running:
@@ -171,6 +198,7 @@ class AutoController:
         return AutoStatus(
             aim_enabled=self.aim_enabled,
             fire_enabled=self.fire_enabled,
+            arc=self.arc,
             person=self._smoothed,
             person_age_sec=None if self._last_seen is None else now - self._last_seen,
             solution=self._solution,
@@ -180,6 +208,7 @@ class AutoController:
             model_text=self.model.describe(),
             video_name=self.video.name if self.video is not None and self.video.recording else None,
             recent_shots=shots[-4:],
+            judging_ids=[p.shot.shot_id for p in self._pending],
         )
 
     # ---- 発射 ------------------------------------------------------------------
@@ -194,6 +223,7 @@ class AutoController:
                 self._last_fire = self._clock()
             return None
         self._last_fire = self._clock()
+        self._judge_pending(self._last_fire, force=True)   # 前の発射の判定は、ここまでの立ち位置で済ませる
         m = status.motors
         speed = status.feeder.speed
         yaw = m.current_yaw if m.current_yaw is not None else m.target_yaw
@@ -201,7 +231,7 @@ class AutoController:
         shot = Shot(
             shot_id=self.shot_log.next_id(), session=self.session,
             time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-            trigger=trigger, speed=speed, yaw_deg=yaw, pitch_deg=pitch, auto_aim=self.aim_enabled,
+            trigger=trigger, speed=speed, yaw_deg=yaw, pitch_deg=pitch, auto_aim=self.aim_enabled, arc=self.arc,
             launch_speed_ms=self.model.state.speeds_ms.get(speed),
             yaw_bias_deg=self.model.state.yaw_bias_deg,
             predicted_distance_cm=self.model.predicted_distance(pitch, speed),
@@ -214,13 +244,70 @@ class AutoController:
             shot.person_distance_cm = sol.person_distance_cm
             shot.person_yaw_deg = sol.person_yaw_deg
         self.shot_log.add(shot)
+        if config.AUTO_LABEL_ENABLED and self._smoothed is not None:
+            self._pending.append(_PendingCatch(shot, self._last_fire, self._smoothed))
         where = (f"人まで {shot.person_distance_cm / 100:.2f}m" if shot.person_distance_cm is not None
                  else "人なし")
         pred = (f"予想 {shot.predicted_distance_cm / 100:.2f}m" if shot.predicted_distance_cm is not None
                 else "予想なし")
-        log.info("発射 #%d(%s)強さ %d、yaw %+.1f°、pitch %+.1f°、%s、%s。結果をターミナルに入力してください。",
-                 shot.shot_id, "自動" if trigger == "auto" else "1 キー", speed, yaw, pitch, where, pred)
+        after = ("受け手が取りに行った位置で自動判定します(見送ったら Z/X/C キーか文章で入力)"
+                 if shot.shot_id in [p.shot.shot_id for p in self._pending]
+                 else "人がいないので自動判定はできません。結果は Z/X/C キーか文章で入力してください")
+        log.info("発射 #%d(%s)強さ %d、yaw %+.1f°、pitch %+.1f°、%s、%s。%s。",
+                 shot.shot_id, "自動" if trigger == "auto" else "1 キー", speed, yaw, pitch, where, pred, after)
         return shot
+
+    # ---- 自動判定 ----------------------------------------------------------------
+
+    def _judge_pending(self, now: float, force: bool = False) -> None:
+        """時間がたった(force なら全部の)発射を判定して記録し、使える結果なら学習し直す。"""
+        done, waiting = [], []
+        for p in self._pending:
+            (done if force or now - p.t_fire >= config.AUTO_LABEL_WINDOW_SEC else waiting).append(p)
+        if not done:
+            return
+        self._pending = waiting
+        relearn = []
+        for p in done:
+            result = estimate_catch(p.baseline, p.samples, p.t_fire)
+            self.shot_log.apply_auto(p.shot, result)
+            if not result.usable:
+                log.info("#%d の自動判定はできませんでした: %s。Z/X/C キーか文章で入力してください。",
+                         p.shot.shot_id, result.note)
+            elif p.shot.label_source() != "auto":
+                log.info("#%d の自動判定: %s(入力された結果を優先します)", p.shot.shot_id,
+                         self._auto_text(p.shot))
+            else:
+                relearn.append(f"#{p.shot.shot_id}: {self._auto_text(p.shot)}")
+        if relearn:
+            self._relearn(" / ".join(relearn))
+
+    def finish(self) -> None:
+        """終了するとき:判定の途中の発射を、ここまでの立ち位置で判定する。"""
+        self._judge_pending(self._clock(), force=True)
+
+    @staticmethod
+    def _auto_text(shot: Shot) -> str:
+        return shot.result_text().replace("自動: ", "自動判定 ")
+
+    # ---- キー入力(Z/X/C) ---------------------------------------------------------
+
+    def quick_label(self, label: str) -> None:
+        """直前の発射に、キーで結果を付ける。label: "short" / "ok" / "long"。"""
+        shot = self.shot_log.get(None)
+        if shot is None:
+            log.warning("まだ発射していません。")
+            return
+        if shot.person_distance_cm is None:
+            log.warning("#%d は人がいないときの発射なので、キー入力は使えません。"
+                        "巻き尺で測って「飛距離4.5m」のように入力してください。", shot.shot_id)
+            return
+        self.shot_log.apply_quick(shot, label)
+        if shot.label_source() != "key":
+            log.info("#%d: キー「%s」を記録しました(文章で入力した結果を優先します)。",
+                     shot.shot_id, QUICK_LABEL_TEXT[label])
+            return
+        self._relearn(f"#{shot.shot_id}: キー「{QUICK_LABEL_TEXT[label]}」")
 
     # ---- ターミナルの入力 ---------------------------------------------------------
 

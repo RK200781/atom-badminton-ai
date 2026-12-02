@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import ballistics  # noqa: E402
 import config  # noqa: E402
 from aiming import AimModel, person_from_muzzle  # noqa: E402
+from catch_label import CatchResult, estimate_catch  # noqa: E402
 from auto_controller import (REASON_AIM_OFF, REASON_NOT_SETTLED, REASON_PERSON_LOST,  # noqa: E402
                              REASON_PERSON_MOVING, AutoController)
 from feedback import parse_command, parse_feedback  # noqa: E402
@@ -51,6 +52,23 @@ class BallisticsTest(unittest.TestCase):
             self.assertEqual(result, ballistics.SOLVE_OK)
             self.assertAlmostEqual(ballistics.range_cm(el, 9.0), d, delta=3.0)
 
+    def test_high_arc_roundtrip_and_is_steeper(self):
+        for d in (420.0, 450.0):
+            low, r1 = ballistics.elevation_for_distance(d, 9.0, ballistics.ARC_LOW)
+            high, r2 = ballistics.elevation_for_distance(d, 9.0, ballistics.ARC_HIGH)
+            self.assertEqual((r1, r2), (ballistics.SOLVE_OK, ballistics.SOLVE_OK))
+            self.assertGreater(high, low + 10.0)
+            self.assertAlmostEqual(ballistics.range_cm(high, 9.0), d, delta=3.0)
+
+    def test_high_arc_out_of_range(self):
+        el, result = ballistics.elevation_for_distance(300.0, 9.0, ballistics.ARC_HIGH)   # 一番高くても飛びすぎ
+        self.assertEqual(result, ballistics.SOLVE_TOO_NEAR)
+        self.assertAlmostEqual(el, config.AIM_ELEVATION_MAX_DEG)
+        self.assertEqual(ballistics.elevation_for_distance(5000.0, 9.0, ballistics.ARC_HIGH)[1],
+                         ballistics.SOLVE_TOO_FAR)
+        with self.assertRaises(ValueError):
+            ballistics.elevation_for_distance(400.0, 9.0, "middle")
+
     def test_elevation_out_of_range(self):
         self.assertEqual(ballistics.elevation_for_distance(5000.0, 9.0)[1], ballistics.SOLVE_TOO_FAR)
         self.assertEqual(ballistics.elevation_for_distance(10.0, 9.0)[1], ballistics.SOLVE_TOO_NEAR)
@@ -60,6 +78,77 @@ class BallisticsTest(unittest.TestCase):
         els = [0.0, 10.0, 20.0]
         ds = [ballistics.range_cm(e, true_v) for e in els]
         self.assertAlmostEqual(ballistics.fit_speed(els, ds), true_v, delta=0.05)
+
+
+class FitSpeedMixedTest(unittest.TestCase):
+    def test_numeric_only_matches_fit_speed(self):
+        els = [0.0, 10.0, 20.0]
+        ds = [ballistics.range_cm(e, 10.5) for e in els]
+        v = ballistics.fit_speed_mixed([(e, d, config.AIM_TARGET_HEIGHT_CM) for e, d in zip(els, ds)], [], 9.0)
+        self.assertAlmostEqual(v, 10.5, delta=0.05)
+
+    def test_numeric_at_catch_height(self):
+        d = float(ballistics.ranges_cm([10.0], 10.5, target_height_cm=100.0)[0])
+        v = ballistics.fit_speed_mixed([(10.0, d, 100.0)], [], 9.0)
+        self.assertAlmostEqual(v, 10.5, delta=0.05)
+
+    def test_short_moves_just_enough(self):
+        prior, el = 9.0, 10.0
+        target = ballistics.range_cm(el, prior)      # 初期値なら、ちょうど人のところに落ちるはず
+        v = ballistics.fit_speed_mixed([], [(el, target, "short")], prior)
+        self.assertLess(v, prior)                    # 足りなかった → 遅いと学習
+        r = ballistics.range_cm(el, v)
+        self.assertLessEqual(r, target - config.QUICK_LABEL_OK_CM + 3.0)
+        self.assertGreater(r, target - config.QUICK_LABEL_OK_CM - 15.0)   # 必要以上には動かさない
+        self.assertGreater(ballistics.fit_speed_mixed([], [(el, target, "long")], prior), prior)
+
+    def test_ok_keeps_prior(self):
+        el = 10.0
+        target = ballistics.range_cm(el, 9.0)
+        self.assertAlmostEqual(ballistics.fit_speed_mixed([], [(el, target, "ok")], 9.0), 9.0, delta=0.05)
+
+    def test_numeric_dominates_keys(self):
+        el = 10.0
+        d = ballistics.range_cm(el, 11.0)
+        v = ballistics.fit_speed_mixed([(el, d, config.AIM_TARGET_HEIGHT_CM)] * 3, [(el, d, "ok")], 9.0)
+        self.assertAlmostEqual(v, 11.0, delta=0.1)
+
+
+# ============================================================
+# catch_label
+# ============================================================
+
+class CatchLabelTest(unittest.TestCase):
+    def samples(self, path, t_fire=0.0, dt=0.1):
+        return [(t_fire + 0.4 + i * dt, x, z) for i, (x, z) in enumerate(path)]
+
+    def test_farthest_point_after_smoothing(self):
+        # 前へ 1m 出て取り、元の位置に戻る。途中に1回だけ検出の飛び(5m)がある
+        path = [(0, 300)] * 3 + [(0, 300 + i * 20) for i in range(1, 6)] + [(0, 400)] * 4 \
+            + [(0, 800)] + [(0, 400)] * 3 + [(0, 300)] * 6
+        r = estimate_catch((0.0, 300.0), self.samples(path), 0.0)
+        self.assertTrue(r.usable)
+        self.assertAlmostEqual(r.Z_cm, 400.0, delta=1.0)
+        self.assertAlmostEqual(r.move_cm, 100.0, delta=1.0)
+
+    def test_standing_still_is_small_move(self):
+        r = estimate_catch((10.0, 300.0), self.samples([(10, 300), (11, 302), (9, 299)] * 4), 0.0)
+        self.assertTrue(r.usable)
+        self.assertLess(r.move_cm, 5.0)
+
+    def test_too_few_samples(self):
+        r = estimate_catch((0.0, 300.0), self.samples([(0, 300)] * 2), 0.0)
+        self.assertFalse(r.usable)
+        self.assertIn("短い", r.note)
+
+    def test_samples_outside_window_are_ignored(self):
+        late = [(config.AUTO_LABEL_WINDOW_SEC + 1.0, 0.0, 600.0)] * 10
+        r = estimate_catch((0.0, 300.0), self.samples([(0, 300)] * 8) + late, 0.0)
+        self.assertLess(r.move_cm, 1.0)
+
+    def test_huge_move_is_rejected(self):
+        r = estimate_catch((0.0, 300.0), self.samples([(0, 900)] * 10), 0.0)
+        self.assertFalse(r.usable)
 
 
 # ============================================================
@@ -187,6 +276,42 @@ class ShotLogTest(unittest.TestCase):
         self.assertEqual(log.get(1).feedback_text, "")
         self.assertIsNone(log.undo())
 
+    def test_quick_and_auto_roundtrip_and_undo(self):
+        log = ShotLog(self.path, "a")
+        log.add(make_shot(1))
+        log.apply_auto(log.get(1), CatchResult(10.0, 420.0, 50.0, 12, ""))
+        log.apply_quick(log.get(1), "short")
+        s1 = ShotLog(self.path, "b").all()[0]
+        self.assertEqual((s1.quick_label, s1.auto_catch_X_cm, s1.auto_catch_Z_cm, s1.auto_move_cm),
+                         ("short", 10.0, 420.0, 50.0))
+        self.assertEqual(log.undo(), 1)          # キー入力は取り消せる。自動判定は残る
+        self.assertEqual(log.get(1).quick_label, "")
+        self.assertEqual(log.get(1).auto_catch_Z_cm, 420.0)
+        with self.assertRaises(ValueError):
+            log.apply_quick(log.get(1), "maybe")
+
+    def test_old_csv_without_new_columns_loads(self):
+        (self.path / "shots_old.csv").write_text(
+            "shot_id,session,time,trigger,speed,yaw_deg,pitch_deg,auto_aim,feedback_text,distance_error_cm\n"
+            "1,old,t,key,2,0,-10,1,1m足りない,-100\n", encoding="utf-8")
+        s = ShotLog(self.path, "new").all()[0]
+        self.assertEqual((s.distance_error_cm, s.quick_label, s.auto_catch_X_cm), (-100.0, "", None))
+
+    def test_label_priority(self):
+        s = make_shot(person_distance=400.0, person_yaw=0.0)
+        self.assertIsNone(s.label_source())
+        s.auto_catch_X_cm, s.auto_catch_Z_cm = 0.0, 475.0 - config.LAUNCHER_MUZZLE_BEHIND_CAMERA_CM
+        self.assertEqual(s.label_source(), "auto")
+        self.assertIn("0.75m 奥", s.result_text())
+        self.assertAlmostEqual(s.actual_direction_deg(), 0.0)
+        s.quick_label = "ok"
+        self.assertEqual(s.label_source(), "key")
+        self.assertIsNone(s.actual_direction_deg())   # キーで直した発射では、自動の左右も使わない
+        s.distance_error_cm = -50.0
+        self.assertEqual(s.label_source(), "manual")
+        # 人がいないときのキー入力は使えない
+        self.assertIsNone(make_shot(person_distance=None, person_yaw=None, quick_label="ok").label_source())
+
     def test_actual_distance_and_direction(self):
         s = make_shot(person_distance=400.0, person_yaw=10.0, distance_error_cm=-100.0, lateral_cm=0.0)
         self.assertEqual(s.actual_distance_cm(), 300.0)
@@ -219,6 +344,14 @@ class AimingTest(unittest.TestCase):
         self.assertLess(sol.pitch_deg, 0)   # 上向き = マイナス
         self.assertAlmostEqual(sol.predicted_distance_cm, 400.0, delta=3.0)
 
+    def test_solve_high_arc(self):
+        m = AimModel()
+        low = m.solve(0.0, 425.0, 2)
+        high = m.solve(0.0, 425.0, 2, ballistics.ARC_HIGH)
+        self.assertEqual(high.warnings, [])
+        self.assertLess(high.pitch_deg, low.pitch_deg - 10.0)   # マイナスが上 → 高い弾道はもっとマイナス
+        self.assertAlmostEqual(high.predicted_distance_cm, 450.0, delta=3.0)
+
     def test_speed_zero_gives_no_pitch(self):
         sol = AimModel().solve(0.0, 375.0, 0)
         self.assertIsNone(sol.pitch_deg)
@@ -228,7 +361,8 @@ class AimingTest(unittest.TestCase):
         true_v, true_bias = 12.0, 2.0   # 実際は yaw の指令より 2° 左に飛ぶ(指令 − 実際 = +2°)
         shots = []
         for i, pitch in enumerate((-5.0, -12.0, -20.0)):
-            actual = ballistics.range_cm(-pitch, true_v)
+            # 文章の入力は床に落ちた位置
+            actual = float(ballistics.ranges_cm([-pitch], true_v, target_height_cm=config.MANUAL_LABEL_HEIGHT_CM)[0])
             person = 450.0
             lateral = math.tan(math.radians(-true_bias)) * actual   # 人は yaw 0° の正面
             shots.append(make_shot(i + 1, speed=2, pitch=pitch, yaw=0.0, person_distance=person, person_yaw=0.0,
@@ -415,6 +549,96 @@ class AutoControllerTest(unittest.TestCase):
         learned = self.ctl.model.state.speeds_ms[2]
         other = AutoController(FakeLauncher(), ShotLog(Path(self.dir.name), "s2"), clock=self.clock)
         self.assertAlmostEqual(other.model.state.speeds_ms[2], learned, delta=0.01)
+
+    def fire_and_walk(self, z_after, seconds=None):
+        """立ち位置 (50, 375) で撃ち、受け手が z_after まで動いて取ったことにして、判定まで進める。"""
+        self.step(n=20)
+        shot = self.ctl.fire("key")
+        self.step(person_xz=(50.0, z_after), n=int((seconds or config.AUTO_LABEL_WINDOW_SEC) / 0.05) + 2)
+        return self.log.get(shot.shot_id)
+
+    def test_auto_judge_learns_from_catch_position(self):
+        before = self.ctl.model.state.speeds_ms[2]
+        shot = self.fire_and_walk(475.0)   # 1m 奥で取った → 飛びすぎ → 速いと学習
+        self.assertEqual(shot.label_source(), "auto")
+        self.assertAlmostEqual(shot.auto_catch_Z_cm, 475.0)
+        self.assertAlmostEqual(shot.auto_move_cm, 100.0)
+        self.assertGreater(self.ctl.model.state.speeds_ms[2], before)
+        self.assertEqual(self.ctl.status().judging_ids, [])
+
+    def test_judging_shown_until_window_ends(self):
+        self.step(n=20)
+        shot = self.ctl.fire("key")
+        self.assertEqual(self.ctl.status().judging_ids, [shot.shot_id])
+        self.step(n=10)
+        self.assertEqual(self.ctl.status().judging_ids, [shot.shot_id])
+
+    def test_next_shot_judges_previous_one(self):
+        self.step(n=20)
+        first = self.ctl.fire("key")
+        self.step(person_xz=(50.0, 300.0), n=20)   # 1 秒で 75cm 手前に出て取った
+        self.ctl.fire("key")
+        self.assertAlmostEqual(self.log.get(first.shot_id).auto_catch_Z_cm, 300.0)
+
+    def test_no_person_no_auto_judge(self):
+        self.step(person_xz=None, n=20)
+        shot = self.ctl.fire("key")
+        self.step(person_xz=None, n=int(config.AUTO_LABEL_WINDOW_SEC / 0.05) + 2)
+        self.assertIsNone(self.log.get(shot.shot_id).auto_catch_Z_cm)
+        self.ctl.quick_label("short")                  # 人がいないのでキーも使えない
+        self.assertEqual(self.log.get(shot.shot_id).quick_label, "")
+
+    def test_lost_person_cannot_judge(self):
+        self.step(n=20)
+        shot = self.ctl.fire("key")
+        self.step(person_xz=None, n=int(config.AUTO_LABEL_WINDOW_SEC / 0.05) + 2)
+        shot = self.log.get(shot.shot_id)
+        self.assertIsNone(shot.label_source())
+        self.assertIn("短い", shot.auto_note)
+
+    def test_quick_label_overrides_auto(self):
+        shot = self.fire_and_walk(375.0)   # 動かなかった(見送った)→ 自動では「ちょうど」
+        speed_auto = self.ctl.model.state.speeds_ms[2]
+        self.ctl.quick_label("short")       # 人が「足りなかった」と直す
+        self.assertEqual(self.log.get(shot.shot_id).label_source(), "key")
+        self.assertLess(self.ctl.model.state.speeds_ms[2], speed_auto)
+        self.ctl.handle_line("取り消し")
+        self.assertAlmostEqual(self.ctl.model.state.speeds_ms[2], speed_auto)
+
+    def test_text_overrides_key_and_auto(self):
+        shot = self.fire_and_walk(475.0)
+        self.ctl.quick_label("ok")
+        self.ctl.handle_line("1m足りない")
+        self.assertEqual(self.log.get(shot.shot_id).label_source(), "manual")
+
+    def test_finish_judges_pending(self):
+        self.step(n=20)
+        shot = self.ctl.fire("key")
+        self.step(person_xz=(50.0, 425.0), n=20)
+        self.ctl.finish()
+        self.assertAlmostEqual(self.log.get(shot.shot_id).auto_catch_Z_cm, 425.0)
+
+    def test_auto_label_disabled(self):
+        old = config.AUTO_LABEL_ENABLED
+        config.AUTO_LABEL_ENABLED = False
+        try:
+            shot = self.fire_and_walk(475.0)
+        finally:
+            config.AUTO_LABEL_ENABLED = old
+        self.assertIsNone(shot.auto_catch_Z_cm)
+
+    def test_toggle_arc_reaims_and_is_recorded(self):
+        self.ctl.toggle_aim()
+        self.step(person_xz=(0.0, 400.0), n=5)
+        low_pitch = self.launcher.aims[-1][1]
+        self.ctl.toggle_arc()
+        st = self.step(person_xz=(0.0, 400.0), n=5)
+        self.assertEqual(st.arc, ballistics.ARC_HIGH)
+        self.assertLess(self.launcher.aims[-1][1], low_pitch - 10.0)
+        self.step(person_xz=(0.0, 400.0), n=20)
+        self.assertEqual(self.ctl.fire("key").arc, ballistics.ARC_HIGH)
+        self.ctl.toggle_arc()
+        self.assertEqual(self.ctl.arc, ballistics.ARC_LOW)
 
     def test_toggle_fire_requires_aim(self):
         self.ctl.toggle_fire()

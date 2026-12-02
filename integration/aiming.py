@@ -8,8 +8,9 @@
     yaw   = atan2(X, Z + 後ろのずれ) + 学習した yaw のずれ          (yaw はプラスが右)
     pitch = −(飛距離が「発射口から人まで」になる上向きの角度)        (pitch はマイナスが上)
 
-学習(shots/ のすべての shots_*.csv から、起動時と結果の入力のたびに計算し直す):
-  - 発射の速さ:強さごとに、入力された「実際の飛距離」に一番合う速さを探す(ballistics.fit_speed)。
+学習(shots/ のすべての shots_*.csv から、起動時と結果が付くたびに計算し直す):
+  - 発射の速さ:強さごとに、結果に一番合う速さを探す(ballistics.fit_speed_mixed)。結果は発射ごとに
+    文章の入力 > キー入力(Z/X/C)> 自動判定(受け手が取った位置)の順に1つだけ使う(Shot.label_source)。
     記録が無い強さは、初期値に「記録がある強さで、初期値から何倍になったか」の中央値を掛ける。
   - yaw のずれ:「発射機が向いていた方向」と「実際に落ちた方向」の差の平均(新しい LEARN_RECENT 件)。
 """
@@ -67,17 +68,25 @@ class AimModel:
         counts = {s: 0 for s in speeds}
         ratios = []
         for speed in speeds:
-            data = [(s.elevation_deg, s.actual_distance_cm()) for s in shots
-                    if s.speed == speed and s.actual_distance_cm() is not None and s.actual_distance_cm() > 0]
-            data = data[-LEARN_RECENT:]
-            if not data:
+            labeled = [s for s in shots if s.speed == speed and s.label_source() is not None][-LEARN_RECENT:]
+            numeric, ordinal = [], []
+            for s in labeled:
+                source = s.label_source()
+                if source == "manual":
+                    if s.actual_distance_cm() > 0:
+                        numeric.append((s.elevation_deg, s.actual_distance_cm(), config.MANUAL_LABEL_HEIGHT_CM))
+                elif source == "key":
+                    ordinal.append((s.elevation_deg, s.person_distance_cm, s.quick_label))
+                else:
+                    numeric.append((s.elevation_deg, s.auto_catch_from_muzzle()[1], config.CATCH_HEIGHT_CM))
+            if not numeric and not ordinal:
                 continue
-            v = ballistics.fit_speed([d[0] for d in data], [d[1] for d in data])
+            v = ballistics.fit_speed_mixed(numeric, ordinal, config.INITIAL_LAUNCH_SPEED_MS[speed])
             lo, hi = config.LAUNCH_SPEED_FIT_RANGE_MS
             if v <= lo + 0.05 or v >= hi - 0.05:
                 log.warning("強さ %d の発射の速さが、探す範囲の端(%.1f m/s)になりました。入力した結果を確かめてください。",
                             speed, v)
-            speeds[speed], counts[speed] = v, len(data)
+            speeds[speed], counts[speed] = v, len(numeric) + len(ordinal)
             ratios.append(v / config.INITIAL_LAUNCH_SPEED_MS[speed])
         if ratios:
             r = statistics.median(ratios)
@@ -103,7 +112,8 @@ class AimModel:
 
     # ---- 狙い ------------------------------------------------------------------
 
-    def solve(self, X_cm: float, Z_cm: float, speed: int) -> AimSolution:
+    def solve(self, X_cm: float, Z_cm: float, speed: int, arc: str = ballistics.ARC_LOW) -> AimSolution:
+        """arc: 弾道("low" 低い / "high" 高い)。"""
         person_yaw, person_dist = person_from_muzzle(X_cm, Z_cm)
         warnings = []
         yaw = person_yaw + self.state.yaw_bias_deg
@@ -115,7 +125,7 @@ class AimModel:
         if v0 is None:
             return AimSolution(yaw, None, person_yaw, person_dist, target, None, None,
                                warnings + ["強さが 0 なので pitch は決められません(yaw だけ合わせます)"])
-        elevation, result = ballistics.elevation_for_distance(target, v0)
+        elevation, result = ballistics.elevation_for_distance(target, v0, arc)
         if result == ballistics.SOLVE_TOO_FAR:
             warnings.append(f"強さ {speed} では届きません(最大 約{ballistics.max_range_cm(v0) / 100:.1f}m)。強くしてください")
         elif result == ballistics.SOLVE_TOO_NEAR:
