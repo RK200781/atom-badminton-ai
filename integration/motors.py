@@ -7,6 +7,11 @@ CubeMars AK45-10 モーター(yaw=105、pitch=104)の CAN 操作。
 - CAN の送受信は1つのスレッド(CAN スレッド)だけが行う。
   50ms ごとに両方のモーターへ目標角を送り(位置の保持ループ)、その合間に受け取った
   フィードバックのフレームから現在角を更新し続ける。
+- 起動時(再開時も)は、両方のモーターから角度が届くまで何も送らない。届いたらその場の角度を
+  目標角にしてから保持を始めるので、起動しただけでは動かない(ノートブックのコンプライアンス版と同じ)。
+- モーターの絶対角度は一周ずれた値(例:原点 180° のところで 540°)で届くことがある。
+  そのまま「原点 + 目標角」を送ると一周回って戻ろうとするため、起動時に最初の角度から
+  「モーターが今いる周での原点」(turn base = 原点 + 360°×n)を決め、以後の現在角・指令はすべてそれを基準にする。
 - 可動範囲のチェックは、CAN に送る直前(_send_targets)の1か所だけで行う。
   範囲外の目標角は端に丸めて警告をログに出し、丸めた値を目標角に書き戻す
   (キーを押し続けて範囲を大きく超えても、逆向きのキーですぐ戻れるようにするため)。
@@ -44,6 +49,16 @@ YAW = Axis("yaw", config.YAW_ID, config.YAW_ORIGIN_DEG, config.YAW_MIN_DEG, conf
 PITCH = Axis("pitch", config.PITCH_ID, config.PITCH_ORIGIN_DEG, config.PITCH_MIN_DEG, config.PITCH_MAX_DEG)
 AXES = (YAW, PITCH)
 AXIS_BY_ID = {axis.motor_id: axis for axis in AXES}
+
+
+def wrap_deg(angle_deg: float) -> float:
+    """角度を -180〜+180° に直す。ノートブックの raw_to_relative() と同じ計算。"""
+    return (angle_deg + 180.0) % 360.0 - 180.0
+
+
+def turn_base_deg(axis: Axis, motor_angle_deg: float) -> float:
+    """モーターの絶対角度から、そのモーターが今いる周での原点(原点 + 360°×n)を求める。"""
+    return motor_angle_deg - wrap_deg(motor_angle_deg - axis.origin_deg)
 
 
 def clamp_angle(axis: Axis, angle_deg: float) -> Tuple[float, bool]:
@@ -148,8 +163,9 @@ class MotorController:
         self._port_factory = port_factory
         self._clock = clock
         self._lock = threading.Lock()
-        self._target = {YAW.name: config.INITIAL_YAW_DEG, PITCH.name: config.INITIAL_PITCH_DEG}
-        self._current = {YAW.name: None, PITCH.name: None}  # (原点からの角度, 受け取った時刻)
+        self._target = {YAW.name: 0.0, PITCH.name: 0.0}  # 保持を始めるときに現在角で置き換える
+        self._raw = {YAW.name: None, PITCH.name: None}  # (モーターの絶対角度, 受け取った時刻)
+        self._turn_base = {YAW.name: None, PITCH.name: None}  # 今いる周での原点。保持を始めるときに決める
         self._port = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -166,11 +182,15 @@ class MotorController:
         return self._error
 
     def current_angle(self, axis: Axis) -> Optional[float]:
+        """原点からの現在角 [deg]。届いていない・古いときは None。"""
         with self._lock:
-            value = self._current[axis.name]
+            value = self._raw[axis.name]
+            base = self._turn_base[axis.name]
         if value is None or self._clock() - value[1] > config.ANGLE_STALE_SEC:
             return None
-        return value[0]
+        if base is None:  # 保持を始める前は、-180〜+180° に直して返す
+            return wrap_deg(value[0] - axis.origin_deg)
+        return value[0] - base
 
     def state(self) -> MotorState:
         with self._lock:
@@ -223,9 +243,13 @@ class MotorController:
             self._port = self._port_factory()
         self._error = None
         self._stop_event.clear()
+        with self._lock:  # 前回の角度は使わず、新しく届いた角度から始める
+            for axis in AXES:
+                self._raw[axis.name] = None
+                self._turn_base[axis.name] = None
         self._thread = threading.Thread(target=self._run, name="can-loop", daemon=True)
         self._thread.start()
-        log.info("保持ループを開始しました(%.0fms 周期)。", config.HOLD_INTERVAL_SEC * 1000)
+        log.info("モーターの角度が届くのを待っています(届いたらその場で保持を始めます)。")
 
     def restart(self) -> None:
         """通信エラーで止まった後に、接続を開き直して再開する。"""
@@ -257,8 +281,12 @@ class MotorController:
     # ---- CAN スレッド ------------------------------------------------------
 
     def _run(self) -> None:
-        next_tick = time.monotonic()
         try:
+            if not self._wait_for_first_feedback():
+                return  # 待っている間に終了を指示された
+            self._hold_from_current()
+            log.info("保持ループを開始しました(%.0fms 周期)。", config.HOLD_INTERVAL_SEC * 1000)
+            next_tick = time.monotonic()
             while not self._stop_event.is_set():
                 self._send_targets()
                 next_tick += config.HOLD_INTERVAL_SEC
@@ -272,11 +300,40 @@ class MotorController:
         else:
             log.info("保持ループを止めました。")
 
+    def _wait_for_first_feedback(self) -> bool:
+        """両方のモーターの角度が届くまで、受信だけを行う。届けば True、終了を指示されたら False。"""
+        deadline = time.monotonic() + config.STARTUP_FEEDBACK_TIMEOUT_SEC
+        while not self._stop_event.is_set():
+            missing = [axis.name for axis in AXES if self.current_angle(axis) is None]
+            if not missing:
+                return True
+            if time.monotonic() >= deadline:
+                raise ConnectionError(
+                    f"{config.STARTUP_FEEDBACK_TIMEOUT_SEC:.0f} 秒待っても {', '.join(missing)} の角度が届きません。"
+                    "モーターの電源・CAN の配線・COM 番号を確認してください")
+            self._receive_until(min(deadline, time.monotonic() + 0.05))
+        return False
+
+    def _hold_from_current(self) -> None:
+        """今いる周での原点を決め、目標角を現在角にする(起動しただけでは動かない)。"""
+        for axis in AXES:
+            with self._lock:
+                motor_angle = self._raw[axis.name][0]
+                base = turn_base_deg(axis, motor_angle)
+                self._turn_base[axis.name] = base
+                self._target[axis.name] = motor_angle - base
+            if abs(base - axis.origin_deg) > 1.0:
+                log.warning("%s のモーター角度 %+.1f° は原点 %.1f° から一周以上ずれています。"
+                            "%+.1f° を原点として扱います(一周回らないように)。",
+                            axis.name, motor_angle, axis.origin_deg, base)
+            log.info("%s はその場(原点から %+.1f°)で保持を始めます。", axis.name, motor_angle - base)
+
     def _send_targets(self) -> None:
         """両方のモーターへ目標角を送る。可動範囲のチェックはここだけで行う。"""
         for axis in AXES:
             with self._lock:
                 raw = self._target[axis.name]
+                base = self._turn_base[axis.name]
             clamped, was_clamped = clamp_angle(axis, raw)
             if was_clamped:
                 log.warning("%s の目標角 %+.1f° は可動範囲外(%+.1f〜%+.1f°)のため %+.1f° に丸めました。",
@@ -285,7 +342,7 @@ class MotorController:
                     if self._target[axis.name] == raw:  # 読んだ後に変わっていなければ書き戻す
                         self._target[axis.name] = clamped
             arbitration_id, data = encode_position_speed(
-                axis.motor_id, axis.origin_deg + clamped,
+                axis.motor_id, base + clamped,
                 config.HOLD_SPEED_RPM, config.HOLD_ACCEL_RPM_S,
             )
             self._port.send(arbitration_id, data)
@@ -308,4 +365,4 @@ class MotorController:
         if axis is None:
             return
         with self._lock:
-            self._current[axis.name] = (motor_angle_deg - axis.origin_deg, self._clock())
+            self._raw[axis.name] = (motor_angle_deg, self._clock())
