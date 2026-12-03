@@ -507,6 +507,23 @@ pip install -r integration\requirements.txt        # 画面(入っていれば�
 pip install -r integration\requirements-voice.txt  # faster-whisper
 ```
 
+> [!IMPORTANT]
+> **`activate` の後、行の先頭に `(venv_win)` が付いているか確認してから** `pip` や `python` を実行する。
+> PowerShell を開き直すたびに `activate` が必要。付いていないまま実行すると、Windows に直接入っている Python が使われ、
+> `pip install` はそちらに入ってしまい、起動すると `ModuleNotFoundError: No module named 'cv2'`(または `faster_whisper`)になる。
+>
+> `activate` で「このシステムではスクリプトの実行が無効」と出るときや、確実に `venv_win` を使いたいときは、
+> 有効にせずに `venv_win` の Python を直接指定してもよい:
+>
+> ```powershell
+> venv_win\Scripts\python.exe -m pip install -r integration\requirements-voice.txt
+> venv_win\Scripts\python.exe integration\voice_test.py
+> ```
+
+**最初の起動で確かめること**:`python integration\voice_test.py` を起動し(StickS3 は無くてよい。「接続を待っています」のままで正常)、
+画面の Whisper の行が「準備中」→「**準備完了**」になり、装置が **CUDA** になっていれば準備はできている。
+初回はモデルのダウンロードで数分「準備中」のままになる。確かめたら Q キーで終了。
+
 **GPU(CUDA)で動かすには**:faster-whisper(CTranslate2)は cuBLAS と cuDNN 9 の DLL が必要。
 CUDA 版の torch(cu124)が入っていれば、`torch\lib` に同じ DLL があるので、`voice_test.py` が自動で使う(何も入れなくてよい)。
 起動時のログで「装置 CUDA」になっていれば OK。GPU で動かせないときは自動で CPU になり、ログに理由が出る。
@@ -667,5 +684,6 @@ Gemini で判定するときは、同じ `CommandResult` を `method="Gemini"` �
 - ファームウェアは**コンパイルも実機での動作も、まだ確かめていない**(開発した環境に Arduino IDE が無かったため)。
   特に、M5Unified の `M5.Mic.record()` の使い方(バッファを順に回し、2 つ前のものを送る)で、音が途切れずに届くか
   (`--save-audio` の wav を聞いて、プツプツ切れていないか)を確かめる。
-- Windows で GPU(CUDA)を使えるか(`torch\lib` の DLL で足りるか)は、実機の PC でまだ確かめていない。
+- ~~Windows で GPU(CUDA)を使えるか~~ → 2026-12-03 に確認済み。`venv_win`(torch 2.6.0+cu124)の `torch\lib` の DLL だけで、
+  `large-v3-turbo` が CUDA(float16)で動いた(追加のインストールは不要)。
 - 日本語の声での認識は、まだ試していない(開発中は合成した音でしか通しを確かめていない)。
