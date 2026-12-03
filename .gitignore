@@ -55,3 +55,19 @@ launch_control/shots/
 # 映像が絶対に入らないよう、フォルダの中はすべて除外し、発射の記録 shots_*.csv(数字だけ)だけを許可する。
 integration/shots/*
 !integration/shots/shots_*.csv
+
+# ===== 音声(声が入るため。大文字の拡張子も除外する) =====
+*.[wW][aA][vV]
+*.[mM][pP]3
+*.[mM]4[aA]
+*.[fF][lL][aA][cC]
+*.[oO][gG][gG]
+*.[rR][aA][wW]
+*.[pP][cC][mM]
+*.[oO][pP][uU][sS]
+*.[aA][aA][cC]
+*.[wW][mM][aA]
+# 音声テスト版(integration/voice_test.py)の記録。認識した文・ログ・発話の wav
+integration/voice_logs/
+# StickS3 の Wi-Fi のパスワードなど(見本の secrets.example.h だけをコミットする)
+integration/sticks3/**/secrets.h

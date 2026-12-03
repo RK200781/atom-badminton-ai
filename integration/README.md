@@ -330,6 +330,8 @@ python -m unittest discover -s integration/tests
 | `test_launcher.py` | stop() で発射できなくなること、終了処理、キーの割り当て |
 | `test_mock.py` | 偽物を使った通し動作(狙う → 発射 → 確認、通信エラー → 再開) |
 | `test_vision.py` | シャトルの距離・人の立ち位置の計算(元のスクリプトと同じ式か)、キャリブレーションの読み込み、CSV、カメラのスレッド(偽物の入力で)、実物の YOLO・MediaPipe(入っていれば) |
+| `test_voice.py` | 音声テスト版:コマンドの判定(表記ゆれ、スタートは厳しく・ストップは緩く、ストップ優先)、TCP の形式(分かれて届く・知らない種類を読み飛ばす)、発話の区切り(合成した音で)、受信から判定までの通し(偽物の文字起こしで)、CSV・wav。本物の faster-whisper は、入っていてモデルがダウンロード済みのときだけ |
+| `test_privacy.py` | 映像・画像・音声、`secrets.h` が Git に入らないこと |
 
 ## 実機での確認手順
 
@@ -421,3 +423,249 @@ python -m unittest discover -s integration/tests
 | 4 | 今のカメラの設置では、人の立ち位置は肩の高さ(140cm と仮定)から出している。使う人の肩の高さに合わせて `SHOULDER_HEIGHT_CM` を直すと精度が上がる | `config.py` の SHOULDER_HEIGHT_CM |
 | 5 | カメラの座標(X/Y/Z、立ち位置)は**カメラが基準**(しかもカメラは約19°上向き)。発射口の位置(カメラの真後ろ25cm・上115cm、正面は同じ向き)は測ったので、自動で狙うときは傾きを補正してから発射機の yaw・pitch に変換する | `config.py` の LAUNCHER_MUZZLE_* |
 | 6 | シャトルの距離 Z が実際より小さく出る問題(約1/3)が、1280×720 でのキャリブレーションのやり直しで直ったかは、まだ確かめていない。fx がやり直す前とほぼ同じ値だったので、直っていない可能性が高い(推測:YOLO の枠が実際のシャトルより大きめに付いている) | `vision.py` の shuttle_position() |
+
+## 音声テスト版(voice_test.py)
+
+ラケット(グリップの上のシャフト)に付けた **M5Stack StickS3** のマイクで選手の声を拾い、Wi-Fi(TCP)で PC に送って、
+Whisper で文字に起こし、「スタート」「ストップ」と判定できるかを試すための、**単独のプログラム**。
+
+- **発射機には一切つながない**(発射機のコードは import しない)。判定した結果は画面・ログ・CSV に出すだけ。
+- 一番確かめたいのは、**プレー中**(スイングの風切り音、打球音、息切れ)に、どのくらい正しく認識できるか、どのくらい遅れるか。
+- 部品(`voice/`)は、うまくいったら `auto_main.py` にそのまま組み込める形にしてある(下の「部品」)。
+- **Windows 側(`venv_win`)で動かす**(WSL では StickS3 からの TCP を直接受けられないため)。
+
+```
+StickS3(マイク) --Wi-Fi・TCP--> PC(Windows)
+  受信 → 発話ごとに区切る → Whisper で文字起こし → コマンドの判定 → 画面・ログ・CSV
+```
+
+### ファイル
+
+| ファイル | 内容 |
+|---|---|
+| `voice_test.py` | テスト版の本体(画面、記録) |
+| `voice_send_wav.py` | wav を StickS3 と同じ形式で TCP 送信する(実機なしで試す) |
+| `voice_eval.py` | 保存した発話の wav を、別のモデル・設定で文字起こしし直して比べる |
+| `voice/settings.py` | 設定値(ポート、区切りのしきい値、モデル、言葉の一覧など) |
+| `voice/protocol.py` | TCP の形式(下の表)の作成と読み取り |
+| `voice/receiver.py` | TCP サーバー(別スレッド) |
+| `voice/segmenter.py` | 音量による発話の区切り |
+| `voice/transcriber.py` | faster-whisper による文字起こし(別スレッド)と、捨てる文の判定 |
+| `voice/commands.py` | 文 → スタート/ストップ/コマンドなし(文字列だけを扱う関数) |
+| `voice/pipeline.py` | 上をキューでつないだもの(`VoicePipeline`) |
+| `voice/records.py`、`voice/wav_io.py`、`voice/sender.py`、`voice/screen.py` | CSV・wav の記録、wav の読み書き、送信、日本語の画面(`main.py` の `Screen` のフォント部分をコピー) |
+| `sticks3/sticks3_voice/` | StickS3 のファームウェア(`sticks3_voice.ino`、見本の `secrets.example.h`) |
+| `requirements-voice.txt` | 追加で必要なライブラリ(faster-whisper) |
+
+### TCP の形式(StickS3 → PC)
+
+1 つのパケット = 見出し 7 バイト + データ本体。すべて**リトルエンディアン**。
+
+| 位置 | 大きさ | 内容 |
+|---|---|---|
+| 0 | 1 バイト(uint8) | 種類。**1 = 音声**。2 以降は将来用(IMU など)。0 は使わない(形式のずれとして切断する) |
+| 1 | 2 バイト(uint16) | データ本体のバイト数(0〜65535) |
+| 3 | 4 バイト(uint32) | StickS3 の起動からのミリ秒 |
+| 7 | 「長さ」バイト | データ本体。音声は 16kHz・16bit(符号付き)・モノラルの PCM。StickS3 は 20ms(320 サンプル = 640 バイト)ずつ送る |
+
+PC は今は音声以外の種類を読み飛ばす(画面に「音声以外を読み飛ばし N 個」と出る)。
+
+### つなぎ方
+
+1. **専用ネットワーク**:PC と StickS3 だけの 2.4GHz の Wi-Fi(ルーターやアクセスポイント)。インターネット接続は不要。
+   StickS3 は 5GHz にはつながらない。
+2. **PC の IP を固定する**:Windows の「設定 → ネットワークとインターネット →(そのネットワークの)プロパティ →
+   IP 割り当て → 編集 → 手動」で、例えば IP `192.168.10.2`、サブネット `255.255.255.0`、ゲートウェイ `192.168.10.1`。
+   StickS3 の IP も固定できる(`secrets.h` の `USE_STATIC_IP`)。
+3. **Windows のファイアウォールで受信ポートを許可する**(**管理者として開いた PowerShell**):
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "voice_test 5005" -Direction Inbound -Protocol TCP -LocalPort 5005 -Action Allow -Profile Any
+   ```
+
+   初めて `voice_test.py` を起動したときに「アクセスを許可しますか」と出たら、**プライベートとパブリックの両方**に
+   チェックを入れて許可する(専用ネットワークは「パブリック」と判断されることが多い)。
+   使い終わってルールを消すときは `Remove-NetFirewallRule -DisplayName "voice_test 5005"`。
+
+### StickS3 への書き込み(Arduino IDE)
+
+1. Arduino IDE 2 の「ファイル → 基本設定 → 追加のボードマネージャの URL」に
+   `https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json` を加え、ボードマネージャで **M5Stack** を入れる。
+2. ライブラリマネージャで **M5Unified** を入れる(M5GFX も一緒に入る)。StickS3 に対応した新しい版を使う。
+3. `integration/sticks3/sticks3_voice/secrets.example.h` を同じフォルダに **`secrets.h`** という名前でコピーし、
+   SSID・パスワード・PC の IP・ポートを書き換える(`secrets.h` は Git に入らない)。
+4. `sticks3_voice.ino` を開き、ボードは **M5StickS3** を選ぶ(一覧に無ければ M5Stack のボードパッケージを新しくする)。
+   StickS3 を USB でつなぎ、ポートを選んで書き込む。書き込めないときは、側面のボタンを押しながら USB をつなぎ直す(書き込みモード)。
+5. 画面に Wi-Fi・PC との接続・電池・音量が出る。マイクの音量は `.ino` の先頭の `MIC_MAGNIFICATION` で変える。
+
+### 準備(Windows、`venv_win`)
+
+```powershell
+cd \\wsl.localhost\Ubuntu-22.04\home\kr\atom-badminton-ai
+venv_win\Scripts\activate
+pip install -r integration\requirements.txt        # 画面(入っていれば不要)
+pip install -r integration\requirements-voice.txt  # faster-whisper
+```
+
+**GPU(CUDA)で動かすには**:faster-whisper(CTranslate2)は cuBLAS と cuDNN 9 の DLL が必要。
+CUDA 版の torch(cu124)が入っていれば、`torch\lib` に同じ DLL があるので、`voice_test.py` が自動で使う(何も入れなくてよい)。
+起動時のログで「装置 CUDA」になっていれば OK。GPU で動かせないときは自動で CPU になり、ログに理由が出る。
+それでも GPU で動かしたいときは、**torch を入れ直さずに**次だけを入れる(既存の CUDA 版 torch はそのまま):
+
+```powershell
+pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+```
+
+モデルは初回だけ自動でダウンロードされる(`large-v3-turbo` は約 1.6GB。インターネットが必要なので、専用ネットワークにつなぐ前に一度起動しておく)。
+
+### 起動
+
+```powershell
+python integration\voice_test.py                         # StickS3 からの接続を待つ
+python integration\voice_test.py --wav X.wav             # StickS3 の代わりに wav を流す(同じ TCP の形式で自分に送る)
+python integration\voice_test.py --save-audio            # 区切った発話ごとの wav も保存する
+python integration\voice_test.py --model small --device cpu
+```
+
+| 引数 | 内容 |
+|---|---|
+| `--port` | 受信ポート(既定 5005。`secrets.h` の `PC_PORT` と同じにする) |
+| `--model` | Whisper のモデル(既定 `large-v3-turbo`。比べるなら `small`、`medium` など) |
+| `--device` | `auto`(既定。GPU が使えれば GPU)/ `cuda` / `cpu` |
+| `--save-audio` | 区切った発話ごとの wav を保存する(既定は保存しない) |
+| `--wav ファイル` | StickS3 の代わりに wav を流す(Whisper の準備ができてから、実際の速さで送る) |
+| `--wav-fast`、`--quit-after-wav` | wav をできるだけ速く流す/流し終えて判定が出たら終了する |
+| `--hint "スタート、ストップ"` | Whisper に言葉のヒントを渡す(既定はなし。誤反応が増えるかもしれないので、`voice_eval.py` で比べてから) |
+| `--no-fallback` | Whisper が自信のないときに、温度を上げてやり直さない(雑音が多い発話で速くなる) |
+| `--start-dbfs` | 発話の開始とみなす音量(既定 -35) |
+| `--log-dir` | 記録のフォルダ(既定 `integration/voice_logs/`) |
+
+別のターミナルから `python integration\voice_send_wav.py X.wav` で wav を送ることもできる(`--host`、`--port`、`--fast`、`--repeat`)。
+
+終了は **Q キー**、ウィンドウを閉じる、**Ctrl+C** のどれでもよい(スレッドと記録のファイルは必ず閉じる)。
+
+### 画面の見方
+
+| 行 | 内容 |
+|---|---|
+| StickS3 | 接続中なら相手の IP と、接続した回数(つなぎ直すと増える)、受信したパケット数 |
+| 音量 | 受け取っている音の大きさ。白い線は少しの間の最大。**黄色の線が発話の開始のしきい値**(-35 dBFS)。普通に話してこの線を超え、黙っているときは下回るのがよい |
+| Whisper | 準備中・準備完了・エラーと、モデル名、装置(CUDA/CPU)。処理待ちが溜まっていたら追いついていない |
+| 話しています… | 発話を区切っている途中。「短すぎて捨てた音」は 0.4 秒未満の音(打球音など) |
+| 集計 | スタート・ストップ・コマンドなしの回数、捨てた文の数、遅れの平均と最大 |
+| 認識した文 | 新しい順に 10 件。時刻、判定[一致した言葉]、文、**遅れ**(無音待ち + 文字起こし)、発話の長さ。緑 = スタート、赤 = ストップ、灰色 = 捨てた文 |
+
+**遅れ** = 判定が出た時刻 − 話し終わり(最後に一定以上の音量があった音を PC が受け取った時刻)。
+「無音待ち」は話し終わりから発話の終わりと判断するまで(設定で約 0.8 秒)、「文字起こし」は Whisper にかかった時間。
+StickS3 → PC の通信の遅れは含まない(StickS3 と PC の時計は合わせていないため)。
+
+### 判定のしかた(`voice/commands.py`)
+
+| 言葉 | 判定 |
+|---|---|
+| スタート | **発話全体がほぼ「スタート」だけ**のとき(「スタート!」「すたーと」「Start.」「スタート、スタート」は可。「スタートダッシュ」「スタートします」などは対象外) |
+| ストップ | **発話のどこかに**「ストップ」「止まれ」「とまれ」「止めて」「とめて」「停止」「やめて」「stop」が含まれていれば(安全のため緩く判定する)。両方入っていたらストップを優先 |
+| それ以外 | コマンドなし |
+
+文字は、全角・半角、ひらがな・カタカナ、英字の大文字・小文字、記号・空白、長音の書き方(「〜」「ー」の数)をそろえてから比べる。
+Whisper が無音や雑音から作りがちな文(「ご視聴ありがとうございました」など。`settings.HALLUCINATION_PHRASES`)は捨てる
+(ただし、ストップと判定された文は捨てない)。言葉の一覧は `voice/settings.py` で変えられる。
+
+### 記録(`integration/voice_logs/`、Git の管理外)
+
+| ファイル | 内容 |
+|---|---|
+| `voice_<日時>.csv` | 認識結果を 1 発話 1 行で追記(Excel でそのまま開ける UTF-8 BOM 付き) |
+| `voice_<日時>.log` | ログ |
+| `voice_<日時>_NNNN.wav` | `--save-audio` のときだけ。区切った発話ごとの音声 |
+
+CSV の列:時刻、文、判定、**一致した言葉**、**判定の方法**(今はすべて「ルール」)、**Geminiの出力**(将来用。今は空)、
+遅れ_秒、無音待ち_秒、文字起こし_秒、発話の長さ_秒、音声の長さ_秒、音量の最大_dBFS、モデル、装置、捨てた理由、最長で区切り、
+音声ファイル、**正解**(空。あとで手で「スタート」「ストップ」「コマンドなし」を記入する)。
+
+### 比べ直す(`voice_eval.py`)
+
+`--save-audio` で録った CSV の「正解」列を記入して、そのまま渡す(wav の場所は CSV から分かる):
+
+```powershell
+python integration\voice_eval.py --labels integration\voice_logs\voice_20261203_101500_ab12.csv
+python integration\voice_eval.py --labels X.csv Y.csv --models small large-v3-turbo --hints "" "スタート、ストップ"
+python integration\voice_eval.py --labels X.csv --no-fallback          # やり直しなしで速くなるか、正解率が落ちないか
+python integration\voice_eval.py --labels X.csv --resegment --start-dbfs -30   # しきい値を変えても区切られるか
+python integration\voice_eval.py integration\voice_logs                # 正解なしで、フォルダの wav をすべて
+```
+
+モデル × ヒントのすべての組み合わせで、件数、正解率、スタート見逃し、ストップ見逃し、**誤ってスタート**、**誤ってストップ**、
+文字起こしの秒数を表にする。「録ったとき」の行は、CSV の「判定」列(録ったときの結果)の成績。
+1 発話ごとの結果は `voice_logs/eval_<日時>.csv` に保存する。
+(発話の区切りより前の段階、たとえば「区切られずに捨てられた発話」は wav が残らないので比べ直せない。
+そこは試験中の画面の「短すぎて捨てた音」と、言ったのに出てこなかった回数で見る。)
+
+### よくある問題
+
+| 症状 | 確かめること |
+|---|---|
+| StickS3 が「PC: 待っています」のまま | PC で `voice_test.py` が起動しているか/`secrets.h` の `PC_IP`・`PC_PORT` が合っているか/ファイアウォールの許可(上の「つなぎ方」3)/PC と StickS3 が同じネットワーク(2.4GHz)にいるか/PC で `ipconfig` を実行し、IP が固定した値になっているか |
+| StickS3 が「Wi-Fi: 接続中…」のまま | SSID・パスワード/5GHz だけのネットワークになっていないか/`USE_STATIC_IP` のアドレスが、ネットワークの範囲に合っているか |
+| 接続と切断をくり返す | 3 秒データが届かないと切断する(`RECV_IDLE_TIMEOUT_SEC`)。電波が弱い、電池が少ない |
+| 音量メーターが動かない | StickS3 の画面の音量も動いていないならマイクの問題(M5Unified の版を新しくする)。`MIC_MAGNIFICATION` を上げる |
+| 話しても「話しています…」にならない | 音量が黄色の線(-35)に届いていない。`MIC_MAGNIFICATION` を上げるか、`--start-dbfs -40` |
+| 黙っていても「話しています…」になる | 風切り音などで線を超えている。`--start-dbfs -30` などに上げる |
+| 認識されない(空の文、捨てた文が多い) | `--save-audio` で録った wav を聞く(声が割れていないか、小さすぎないか)。`voice_eval.py` で `--models` や `--hints` を比べる |
+| 「スタート」が「コマンドなし」になる | 文の欄を見る。「スタートします」のように余計な言葉が付くと、スタートにはしない(厳しい判定)。Whisper が別の言葉にしているなら `--hint` を試す |
+| 言っていないのにストップになる | 「一致した言葉」の列を見て、誤反応の多い言葉を `settings.STOP_WORDS` から外すか検討する |
+| 遅れが大きい | 画面の内訳を見る。無音待ち(約 0.8 秒)は `SEG_END_SILENCE_SEC`。文字起こしが長いなら装置が CPU になっていないか、`--no-fallback`、`--model small` を試す |
+| Whisper が「エラー」 | 画面とログに理由が出る。`faster_whisper` が無い → `requirements-voice.txt` を入れる。DLL が無い → 上の「GPU で動かすには」 |
+
+### 試験の手順(チェックリスト)
+
+各段階で `--save-audio` を付けて起動し、終わったら CSV の「正解」列を記入して、下の表に結果を書く。
+「正しく判定された割合」は、そのコマンドを言った回数のうち、正しく判定された回数の割合。
+遅れは、正しく判定されたものの「遅れ_秒」から出す。
+
+1. **PC 側だけ**:`python integration\voice_test.py --wav X.wav`(または `voice_send_wav.py`)で、
+   文・判定・遅れが画面と CSV に出ることを確かめる(「スタート」「ストップ」と言った wav を、スマホなどで録って用意する。録った wav は Git に入らない)。
+2. **手に持って、静かな場所**:StickS3 を手に持ち、「スタート」「ストップ」を各 10 回言う(1 回ごとに 2〜3 秒あける)。
+3. **ラケットに付けて素振り**:素振りをしながら、各 10 回言う。
+4. **実際に打ちながら**:打ちながら、各 10 回言う。
+5. **誤反応の確認**:コマンドを言わずに、普段の会話や掛け声(「ナイス」「はい」「もう一本」など)を 5 分ほど出し続ける。
+   スタートやストップと判定されたら誤反応(「一致した言葉」の列で、どの言葉で誤反応したかも記録する)。
+
+| 段階 | モデル/装置 | スタート:正しく判定 | ストップ:正しく判定 | 誤判定の数(内訳) | 遅れ 平均 | 遅れ 最大 | メモ(しきい値、気付いたこと) |
+|---|---|---|---|---|---|---|---|
+| 1. wav(PC 側だけ) | | / | / | | | | |
+| 2. 手に持って・静か | | /10 | /10 | | | | |
+| 3. ラケット・素振り | | /10 | /10 | | | | |
+| 4. 打ちながら | | /10 | /10 | | | | |
+| 5. 誤反応(5 分) | | − | − | スタート: ストップ: | − | − | 言った掛け声: |
+
+誤判定の数の内訳:「スタートと言ったのにストップ」「何も言っていないのにスタート」など。
+段階 3・4 の結果が悪いときは、`voice_eval.py` で同じ wav をモデル・ヒント・やり直しなしで比べ直してから、設定を変えて同じ段階をやり直す。
+
+### 部品(auto_main.py への組み込み用)
+
+```python
+from voice import VoicePipeline, START, STOP
+
+voice = VoicePipeline()          # port、engine(偽物も可)、segmenter_config を変えられる
+voice.start()                    # 受信と Whisper のスレッドを立ち上げる(ポートが使えなければ例外)
+while True:                      # メインループ
+    for r in voice.results():    # ConsoleInput.lines() と同じく、待たずに取り出す
+        if r.dropped:            # 捨てた文(雑音など)
+            continue
+        if r.command.kind == STOP: ...
+    s = voice.status()           # 接続・音量・Whisper の状態
+voice.stop()
+```
+
+`r.command` は `CommandResult`(`kind`、`matched` = 一致した言葉、`method` = 判定の方法、`detail` = 将来の向きのラベル用)。
+向き(「ひだり15、うえ10、ふつう」→ `l15-u10-s2`)や結果(「1m足りない」)を足すときは、`voice/commands.py` の `RULES` に判定の関数を足す。
+Gemini で判定するときは、同じ `CommandResult` を `method="Gemini"` で返し、CSV の「Geminiの出力」列に出力を書く。
+
+### まだ確かめていないこと
+
+- ファームウェアは**コンパイルも実機での動作も、まだ確かめていない**(開発した環境に Arduino IDE が無かったため)。
+  特に、M5Unified の `M5.Mic.record()` の使い方(バッファを順に回し、2 つ前のものを送る)で、音が途切れずに届くか
+  (`--save-audio` の wav を聞いて、プツプツ切れていないか)を確かめる。
+- Windows で GPU(CUDA)を使えるか(`torch\lib` の DLL で足りるか)は、実機の PC でまだ確かめていない。
+- 日本語の声での認識は、まだ試していない(開発中は合成した音でしか通しを確かめていない)。
