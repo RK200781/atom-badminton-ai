@@ -1,0 +1,14 @@
+# 音声テスト版(voice_test.py、voice_eval.py)に追加で必要なもの。Windows 側(venv_win)に入れる。
+#   pip install -r integration\requirements-voice.txt
+# 画面(opencv-python、numpy、pillow)は integration/requirements.txt のものを使う。
+#
+# GPU(CUDA)で動かすには cuBLAS と cuDNN 9 が必要。CUDA 版の torch が入っていれば、その DLL を自動で使う
+# (README の「音声テスト版」参照)。torch はここでは入れない(入れ直すと CPU 版になることがある)。
+
+faster-whisper==1.2.1
+
+# Gemini(今は voice_test.py --check-gemini だけ。将来、文字起こしをコマンドに変換するのに使う)
+# interactions(mic_IMU.ipynb と同じ呼び方)が使える版以上
+google-genai>=1.55.0
+# リポジトリ直下の .env から GEMINI_API_KEY を読む
+python-dotenv>=1.0.0
