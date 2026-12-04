@@ -53,6 +53,24 @@ class NoMediaInGitTest(unittest.TestCase):
         result = subprocess.run(["git", "check-ignore", "-q", "--no-index", "integration/shots/shots_x.csv"], cwd=REPO)
         self.assertEqual(result.returncode, 1, "学習データ shots_*.csv は共有する(除外しない)")
 
+    def test_api_keys_are_ignored(self):
+        """Gemini の API キーを書く .env は Git に入れない。見本の .env.example はコミットする。"""
+        for path in (".env", "integration/.env"):
+            result = subprocess.run(["git", "check-ignore", "-q", "--no-index", path], cwd=REPO)
+            self.assertEqual(result.returncode, 0, f"{path} が除外されていません")
+        result = subprocess.run(["git", "check-ignore", "-q", "--no-index", ".env.example"], cwd=REPO)
+        self.assertEqual(result.returncode, 1, "見本の .env.example はコミットする(除外しない)")
+        self.assertNotIn(".env", git("ls-files").splitlines(), ".env が Git に入っています")
+
+    def test_env_example_has_no_values(self):
+        example = REPO / ".env.example"
+        if not example.exists():
+            self.skipTest(".env.example がない")
+        for line in example.read_text(encoding="utf-8").splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                name, _, value = line.partition("=")
+                self.assertEqual(value.strip(), "", f".env.example の {name} に値が書かれています(キーは .env に書く)")
+
 
 if __name__ == "__main__":
     unittest.main()

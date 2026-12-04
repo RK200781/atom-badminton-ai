@@ -6,3 +6,9 @@
 # (README の「音声テスト版」参照)。torch はここでは入れない(入れ直すと CPU 版になることがある)。
 
 faster-whisper==1.2.1
+
+# Gemini(今は voice_test.py --check-gemini だけ。将来、文字起こしをコマンドに変換するのに使う)
+# interactions(mic_IMU.ipynb と同じ呼び方)が使える版以上
+google-genai>=1.55.0
+# リポジトリ直下の .env から GEMINI_API_KEY を読む
+python-dotenv>=1.0.0
