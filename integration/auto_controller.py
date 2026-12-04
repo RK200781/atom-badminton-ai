@@ -53,6 +53,7 @@ class AutoStatus:
     video_name: Optional[str]
     recent_shots: List[Shot] = field(default_factory=list)
     judging_ids: List[int] = field(default_factory=list)   # 自動判定の途中の発射の番号
+    speed_pending: bool = False          # 人を見つけたら強さを自動で決める(声の「スタート」の後)
 
 
 @dataclass
@@ -75,6 +76,7 @@ class AutoController:
         self._clock = clock
         self.aim_enabled = False
         self.fire_enabled = False
+        self.speed_pending = False      # True なら、人を見つけたときに強さを自動で決める
         self.arc = config.AIM_ARC_DEFAULT
         self._history = collections.deque()   # (時刻, X, Z)
         self._last_person_ts = None
@@ -107,10 +109,30 @@ class AutoController:
         self.arc = ballistics.ARC_HIGH if self.arc == ballistics.ARC_LOW else ballistics.ARC_LOW
         log.info("弾道: %s", ballistics.ARC_LABELS[self.arc])
 
+    def enable_auto(self, why: str, pick_speed: bool = False) -> None:
+        """自動狙いと自動発射をオンにする(M と F を押したのと同じ)。音声の「スタート」から使う。
+
+        pick_speed=True なら、人を見つけたときに、立ち位置に届く強さを自動で決めて設定する。
+        """
+        if not (self.aim_enabled and self.fire_enabled):
+            self.aim_enabled = self.fire_enabled = True
+            log.info("自動狙い・自動発射をオンにしました(%s)。", why)
+        if pick_speed:
+            self.speed_pending = True
+            log.info("強さは、人を見つけたら立ち位置から自動で決めます。")
+
     def disable(self, why: str) -> None:
+        self.speed_pending = False
         if self.aim_enabled or self.fire_enabled:
             self.aim_enabled = self.fire_enabled = False
             log.info("自動狙い・自動発射をオフにしました(%s)。", why)
+
+    def _pick_speed(self, status) -> None:
+        """人の立ち位置から強さを決めて設定する(1 回だけ)。"""
+        speed, why = self.model.choose_speed(*self._smoothed, self.arc)
+        self.speed_pending = False
+        self.launcher.set_speed(speed)
+        log.info("強さを自動で %d(%s)にしました:%s。", speed, config.SPEED_LABELS[speed], why)
 
     # ---- 毎周期 ----------------------------------------------------------------
 
@@ -153,6 +175,9 @@ class AutoController:
         self._update_person(person, now)
         self._judge_pending(now)
         status = self.launcher.status()
+        if self.speed_pending and self._smoothed is not None and status.motors.running:
+            self._pick_speed(status)
+            status = self.launcher.status()
         speed = status.feeder.speed
         self._solution = self.model.solve(*self._smoothed, speed, self.arc) if self._smoothed else None
 
@@ -209,6 +234,7 @@ class AutoController:
             video_name=self.video.name if self.video is not None and self.video.recording else None,
             recent_shots=shots[-4:],
             judging_ids=[p.shot.shot_id for p in self._pending],
+            speed_pending=self.speed_pending,
         )
 
     # ---- 発射 ------------------------------------------------------------------

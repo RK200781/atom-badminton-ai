@@ -135,6 +135,31 @@ class AimModel:
         predicted = ballistics.table_range_cm(-pitch, v0)
         return AimSolution(yaw, pitch, person_yaw, person_dist, target, predicted, v0, warnings)
 
+    def choose_speed(self, X_cm: float, Z_cm: float, arc: str = ballistics.ARC_LOW):
+        """人の立ち位置に届く強さ(1〜3)を選ぶ。届くもののうち一番弱いもの(安全側)。
+
+        (強さ, 説明) を返す。どれでも届かなければ一番強いもの、どれでも近すぎれば一番弱いもの。
+        """
+        speeds = sorted(s for s in self.state.speeds_ms if s in (1, 2, 3))
+        too_far = []
+        for speed in speeds:
+            sol = self.solve(X_cm, Z_cm, speed, arc)
+            if sol.pitch_deg is None:
+                continue
+            if any("届きません" in w for w in sol.warnings):
+                too_far.append(speed)
+                continue
+            if any("近すぎ" in w for w in sol.warnings):
+                continue
+            # pitch が可動範囲の端で丸められて、狙った距離に届かないときも使わない
+            if sol.predicted_distance_cm is not None and not math.isnan(sol.predicted_distance_cm) \
+                    and abs(sol.predicted_distance_cm - sol.target_distance_cm) > config.AUTO_SPEED_TOLERANCE_CM:
+                continue
+            return speed, f"発射口から {sol.person_distance_cm / 100:.1f}m に届く一番弱い強さ"
+        if speeds and len(too_far) == len(speeds):
+            return speeds[-1], "どの強さでも届かないので、一番強い強さ"
+        return speeds[0], "ちょうど合う強さがないので、一番弱い強さ"
+
     def predicted_distance(self, pitch_deg: float, speed: int) -> Optional[float]:
         v0 = self.state.speeds_ms.get(speed)
         if v0 is None:

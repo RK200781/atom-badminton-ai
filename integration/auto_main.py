@@ -7,6 +7,7 @@
     python auto_main.py --mock              偽物のモーターと Arduino +カメラ
     python auto_main.py --camera-file X.mp4 カメラの代わりに動画ファイルを使う
     python auto_main.py --no-record         録画しない
+    python auto_main.py --voice             StickS3 のマイクの声(「スタート」「ストップ」)でも操作する
 
 手動版(main.py)のキー操作はすべてそのまま使える。追加のキー:
     M        自動狙い オン/オフ(人に向けて yaw・pitch を合わせる)
@@ -18,7 +19,10 @@ W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。ス�
 発射の結果は自動で判定する:受け手が飛んできたシャトルを取りに行くと、撃った時の立ち位置から
 取った位置までの差を結果として学習する。見送ったときなどは Z/X/C キーで直すか、
 このプログラムを起動した**ターミナル**に文章を打って Enter(例:「1m足りない」「右に30cm」)。
-人の入力が自動判定より優先される。「help」で入力の例が出る。記録は shots/shots_<セッション>.csv(Git で共有する)、録画は shots/session_<セッション>.mp4。
+人の入力が自動判定より優先される。「help」で入力の例が出る。
+
+--voice のとき(voice_control.py):「ストップ」= スペースと同じ停止、「スタート」= 止める前の強さで自動狙い・自動発射をオン。
+StickS3 のボタンは操作に使わない(表示とログだけ)。認識結果は voice_logs/voice_<セッション>.csv。記録は shots/shots_<セッション>.csv(Git で共有する)、録画は shots/session_<セッション>.mp4。
 """
 
 import argparse
@@ -40,6 +44,7 @@ from camera import CameraError
 from feedback import HELP_TEXT
 from session_video import SessionVideo
 from shots import ShotLog
+from voice_control import VoiceControl
 
 log = logging.getLogger("launcher.auto_main")
 
@@ -87,9 +92,12 @@ class AutoScreen(manual.Screen):
     def __init__(self):
         super().__init__()
         self.auto: AutoStatus = None
+        self.voice_lines = None     # --voice のときの表示((文字, 色) のリスト)
 
     def _footer_lines(self):
-        return [
+        voice = [] if self.voice_lines is None else [
+            ("音声:「スタート」= 止める前の強さで自動狙い・自動発射オン  「ストップ」= 停止(スペースと同じ)", GRAY)]
+        return voice + [
             ("M:自動狙い オン/オフ  F:自動発射 オン/オフ  H:弾道 低い/高い  (W/A/S/D で自動狙いは切れる)", GRAY),
             ("結果: 受け手が取りに行けば自動判定  Z:足りない X:ちょうど C:超えた(見送ったとき)", GRAY),
             ("1:発射  2/3/4:強さ 弱/中/強  5:ローラー停止  W/S:pitch -/+  A/D:yaw -/+", GRAY),
@@ -104,6 +112,8 @@ class AutoScreen(manual.Screen):
         lines.append(("", WHITE))
         lines.append((f"自動狙い: {'オン' if a.aim_enabled else 'オフ'}   自動発射: {'オン' if a.fire_enabled else 'オフ'}"
                       f"   弾道: {ARC_LABELS[a.arc]}", GREEN if a.aim_enabled else WHITE))
+        if a.speed_pending:
+            lines.append(("  強さ: 人を見つけたら、立ち位置から自動で決めます", YELLOW))
         sol = a.solution
         if a.person is None:
             age = "" if a.person_age_sec is None else f"({a.person_age_sec:.0f} 秒前から)"
@@ -124,6 +134,8 @@ class AutoScreen(manual.Screen):
                     lines.append((f"   ・{r}", YELLOW))
             else:
                 lines.append(("  自動発射: 条件がそろいました", GREEN))
+        if self.voice_lines is not None:
+            lines.extend(self.voice_lines)
         lines.append((f"  学習: {a.model_text}", GRAY))
         lines.append((f"  録画: {a.video_name or 'していません'}", GRAY))
         for shot in reversed(a.recent_shots):
@@ -135,6 +147,58 @@ class AutoScreen(manual.Screen):
                 result = result or "(結果がありません。Z/X/C キーか文章で入力)"
             lines.append((f"  #{shot.shot_id} 強さ{shot.speed} pitch {shot.pitch_deg:+.1f}° → {result}", color))
         return lines
+
+
+def voice_screen_lines(vs, control: VoiceControl, last_result):
+    """音声の受信・Whisper・最後の判定と、発射機にしたこと。"""
+    rs, ws = vs.receiver, vs.whisper
+    if rs.receiving:
+        problems = rs.filled_packets + rs.big_gaps + rs.restarts
+        recv = f"受信中 {rs.peer}({rs.audio_rate:.0f}/秒" + (f"、抜け {rs.filled_packets}" if problems else "") + ")"
+    else:
+        recv = f"受信なし(UDP {rs.audio_port}、装置 {rs.device_id})"
+    speak = "  話しています…" if vs.segment_active else ""
+    color = GREEN if rs.receiving and ws.state == "準備完了" else YELLOW
+    lines = [(f"音声: {recv}  Whisper {ws.state}({ws.device}){speak}", color)]
+    if ws.error:
+        lines.append((f"  {ws.error}", RED))
+    if last_result is not None:
+        r = last_result
+        label = f"捨てた({r.dropped_reason.split('(')[0]})" if r.dropped else r.command.label
+        lines.append((f"  最後に認識: {r.wall_time:%H:%M:%S}「{r.text}」→ {label}(遅れ {r.latency_sec:.2f} 秒)", GRAY))
+    if control.history:
+        a = control.history[-1]
+        stamp = datetime.datetime.fromtimestamp(a.wall_time).strftime("%H:%M:%S")
+        what = "スタート" if a.kind == "start" else "ストップ"
+        if a.accepted:
+            lines.append((f"  {stamp} 音声で{what}: {a.detail}", GREEN if a.kind == "start" else RED))
+        else:
+            lines.append((f"  {stamp} 音声で{what}: 受け付けませんでした({a.detail})", YELLOW))
+    return lines
+
+
+def start_voice(args, session):
+    """--voice のとき、音声の受信と Whisper を始める。使えなければ None(発射機はキーで操作できる)。"""
+    try:
+        from voice import settings as voice_settings
+        from voice.pipeline import VoicePipeline
+        from voice.records import ResultLog
+        from voice.transcriber import WhisperEngine
+    except Exception as e:
+        log.error("音声の部品を読み込めませんでした: %s(requirements-voice.txt を入れる。音声なしで続けます)", e)
+        return None, None
+    engine = WhisperEngine(model_name=args.voice_model or voice_settings.WHISPER_MODEL, device=args.voice_device)
+    pipeline = VoicePipeline(engine=engine, device_id=args.voice_device_id, audio_port=args.voice_audio_port,
+                             imu_port=args.voice_imu_port)
+    try:
+        pipeline.start()
+    except OSError as e:
+        log.error("音声の受信ポート(UDP %d・%d)を開けませんでした: %s(ノートブックや voice_test.py が使っていないか確認。"
+                  "音声なしで続けます)", args.voice_audio_port, args.voice_imu_port, e)
+        return None, None
+    result_log = ResultLog(voice_settings.LOG_DIR, session)
+    log.info("音声で操作できます(Whisper %s を準備中。認識結果: %s)。", engine.model_name, result_log.path)
+    return pipeline, result_log
 
 
 def draw_auto_overlay(frame, a: AutoStatus):
@@ -202,6 +266,14 @@ def parse_args(argv=None):
     parser.add_argument("--no-record", action="store_true", help="録画しない")
     parser.add_argument("--motor-trace", action="store_true",
                         help="モーターの制御の記録(角度・目標・速さ・電流)を logs/motor_trace_<日時>.csv に残す")
+    parser.add_argument("--voice", action="store_true",
+                        help="StickS3 のマイクの声(「スタート」「ストップ」)でも操作する(UDP で受信。voice/settings.py)")
+    parser.add_argument("--voice-model", default=None, help="--voice の Whisper のモデル(既定 large-v3-turbo)")
+    parser.add_argument("--voice-device", default="auto", choices=["auto", "cuda", "cpu"],
+                        help="--voice の Whisper を動かす装置(既定 auto)")
+    parser.add_argument("--voice-device-id", default="RACKET2", help="--voice で受け付ける StickS3 の装置ID")
+    parser.add_argument("--voice-audio-port", type=int, default=5004, help="--voice の音声の UDP ポート")
+    parser.add_argument("--voice-imu-port", type=int, default=5001, help="--voice の IMU・ボタンの UDP ポート")
     parser.add_argument("--shots-dir", type=Path, default=config.SHOTS_DIR,
                         help=f"発射の記録と録画のフォルダ(学習はここの shots_*.csv すべてから)。既定: {config.SHOTS_DIR}")
     args = parser.parse_args(argv)
@@ -221,6 +293,9 @@ def main(argv=None) -> int:
     launcher = manual.build_launcher(args)
     controller = AutoController(launcher, shot_log, video=video)
     console = ConsoleInput()
+    voice = voice_log = None
+    voice_control = VoiceControl(launcher, controller)
+    last_voice_result = None
 
     camera_worker = None
     camera_note = None
@@ -237,6 +312,8 @@ def main(argv=None) -> int:
         if camera_worker is not None:
             camera_worker.start()
             manual.open_camera_window()
+        if args.voice:
+            voice, voice_log = start_voice(args, session)
         console.start()
         print(HELP_TEXT, flush=True)
         screen = AutoScreen()
@@ -248,6 +325,17 @@ def main(argv=None) -> int:
             screen.auto = controller.tick(person)
             for line in console.lines():
                 controller.handle_line(line)
+            if voice is not None:
+                voice_control.observe(launcher.status())
+                for result in voice.results():
+                    voice_log.write(result)
+                    last_voice_result = result
+                    voice_control.handle(result, camera_ok=camera_worker is not None)
+                for _ in voice.imu_samples():
+                    pass    # IMU は今は使わない
+                for _ in voice.button_commands():
+                    pass    # ボタンは操作に使わない方針(受信のログにだけ出る)
+                screen.voice_lines = voice_screen_lines(voice.status(), voice_control, last_voice_result)
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
             if camera_worker is not None:
                 frame = camera_worker.latest_frame()
@@ -272,6 +360,14 @@ def main(argv=None) -> int:
         log.exception("エラーで終了します。")
         exit_code = 1
     finally:
+        if voice is not None:
+            try:
+                voice.stop()
+                for result in voice.results():
+                    voice_log.write(result)
+                voice_log.close()
+            except Exception as e:
+                log.error("音声の終了処理でエラー: %s", e)
         controller.disable("終了するため")
         try:
             controller.finish()
