@@ -2,29 +2,37 @@
 """
 CubeMars AK45-10 モーター(yaw=105、pitch=104)の CAN 操作。
 
-ノートブック Untitled-2.ipynb のセル2・セル3 を元に .py として書き直したもの。
+**電流による制御**(ノートブック Untitled-2.ipynb のコンプライアンス版、commit 04b201e と同じ方式)。
 
-- CAN の送受信は1つのスレッド(CAN スレッド)だけが行う。
-  50ms ごとに両方のモーターへ目標角を送り(位置の保持ループ)、その合間に受け取った
-  フィードバックのフレームから現在角を更新し続ける。
-- 起動時(再開時も)は、両方のモーターから角度が届くまで何も送らない。届いたらその場の角度を
-  目標角にしてから保持を始めるので、起動しただけでは動かない(ノートブックのコンプライアンス版と同じ)。
-- モーターの絶対角度は一周ずれた値(例:原点 180° のところで 540°)で届くことがある。
-  そのまま「原点 + 目標角」を送ると一周回って戻ろうとするため、起動時に最初の角度から
-  「モーターが今いる周での原点」(turn base = 原点 + 360°×n)を決め、以後の現在角・指令はすべてそれを基準にする。
-- 可動範囲のチェックは、CAN に送る直前(_send_targets)の1か所だけで行う。
-  範囲外の目標角は端に丸めて警告をログに出し、丸めた値を目標角に書き戻す
-  (キーを押し続けて範囲を大きく超えても、逆向きのキーですぐ戻れるようにするため)。
-- 通信エラーが起きたら CAN スレッドは止まり、error に理由が残る。
-  restart() で接続を開き直して再開できる(「動作中」の印が残って再開できない、
-  ノートブックの不具合は、スレッドが生きているかどうかで判定することで直している)。
+- モーターには位置ではなく**電流**(Current Loop、CAN_PACKET_SET_CURRENT)を送る。
+  電流は Python 側で「目標角との差 × ばね − 速さ × ダンパ」で計算し、上限(MAX_CURRENT)で抑える。
+- 角度は、モーターが返す絶対角度から原点を引いて -180〜+180° に直して使う(ノートブックの raw_to_relative())。
+  モーター内部の角度の基準(何周目か)がずれていても、影響を受けない。
+  ※ 以前は位置の指令(Position-Speed Loop)を送っていたが、モーターが返す角度と位置の指令の基準が
+    食い違うことがあり、起動時に pitch が端まで回って押し続けた(2026-12-04 実機)。そのためこの方式に変えた。
+- 目標角(set_target / nudge)へは、TARGET_SLEW_RATE_DEG_S の速さでゆっくり近づける(ランプ)。
+- 起動時(再開時も)は、両方のモーターから角度が届くまで何も送らない。届いたらその場の角度を目標にして
+  制御を始めるので、起動しただけでは動かない。
+- 可動範囲:目標角は範囲に丸め(警告を出し、丸めた値を目標に書き戻す)、範囲の外にいるときは、
+  さらに外へ押す電流を 0 にする(ノートブックのソフトリミット)。
+- 安全装置:現在角が目標から TRACKING_ERROR_LIMIT_DEG 以上離れたまま TRACKING_ERROR_SEC たったら、
+  電流を 0 にして止める(電流の向きの設定ミスや引っかかりで、端を押し続けないように)。
+  目標へ向けて電流を出しているのに目標から遠ざかっている(逆走)ときは、REVERSE_SEC で止める。
+- 角度が届かないあいだは電流 0 を送る。FEEDBACK_LOST_SEC 届かなければ通信エラーとして止める。
+- 止まるとき(終了・エラー)は電流 0 を送る。**力が抜けるので、pitch は重さで下がることがある**。
+- CAN の送受信は1つのスレッド(CAN スレッド)だけが行う。通信エラーで止まったら error に理由が残り、
+  restart() で接続を開き直して再開できる。
 """
 
+import collections
+import csv
+import datetime
 import logging
 import struct
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Optional, Tuple
 
 import config
@@ -43,10 +51,23 @@ class Axis:
     origin_deg: float
     min_deg: float
     max_deg: float
+    kp: float               # ばね [A/deg]
+    kd: float               # ダンパ [A/(deg/s)]
+    ki: float               # 積分 [A/(deg·s)]
+    ki_max_a: float         # 積分で足す電流の上限 [A]
+    max_current_a: float    # 電流の上限 [A]
+    current_sign: float     # 電流の向き(+1 / -1)
 
 
-YAW = Axis("yaw", config.YAW_ID, config.YAW_ORIGIN_DEG, config.YAW_MIN_DEG, config.YAW_MAX_DEG)
-PITCH = Axis("pitch", config.PITCH_ID, config.PITCH_ORIGIN_DEG, config.PITCH_MIN_DEG, config.PITCH_MAX_DEG)
+YAW = Axis("yaw", config.YAW_ID, config.YAW_ORIGIN_DEG, config.YAW_MIN_DEG, config.YAW_MAX_DEG,
+           config.YAW_KP, config.YAW_KD, config.YAW_KI, config.YAW_KI_MAX_A,
+           config.YAW_MAX_CURRENT_A, config.YAW_CURRENT_SIGN)
+PITCH = Axis("pitch", config.PITCH_ID, config.PITCH_ORIGIN_DEG, config.PITCH_MIN_DEG, config.PITCH_MAX_DEG,
+             config.PITCH_KP, config.PITCH_KD, config.PITCH_KI, config.PITCH_KI_MAX_A,
+             config.PITCH_MAX_CURRENT_A, config.PITCH_CURRENT_SIGN)
+
+# フィードバックの速度(ERPM)→ 出力軸の deg/s。記録用(制御には使っていない)
+_POLE_PAIRS, _GEAR_RATIO = 14, 10.0
 AXES = (YAW, PITCH)
 AXIS_BY_ID = {axis.motor_id: axis for axis in AXES}
 
@@ -56,51 +77,48 @@ def wrap_deg(angle_deg: float) -> float:
     return (angle_deg + 180.0) % 360.0 - 180.0
 
 
-def turn_base_deg(axis: Axis, motor_angle_deg: float) -> float:
-    """モーターの絶対角度から、そのモーターが今いる周での原点(原点 + 360°×n)を求める。"""
-    return motor_angle_deg - wrap_deg(motor_angle_deg - axis.origin_deg)
-
-
 def clamp_angle(axis: Axis, angle_deg: float) -> Tuple[float, bool]:
     """原点からの角度を可動範囲に丸める。(丸めた値, 丸めたかどうか) を返す。"""
     clamped = max(axis.min_deg, min(axis.max_deg, float(angle_deg)))
     return clamped, clamped != float(angle_deg)
 
 
+def move_toward(current: float, target: float, max_step: float) -> float:
+    """current を target へ max_step だけ近づける(ノートブックと同じ)。"""
+    if target > current:
+        return min(current + max_step, target)
+    if target < current:
+        return max(current - max_step, target)
+    return current
+
+
+def hold_current(axis: Axis, current_deg: float, target_deg: float, velocity_deg_s: float,
+                 integral_a: float = 0.0) -> float:
+    """保持の電流 [A](向きの補正 current_sign をかける前)。ノートブックの HOLD 用電流とソフトリミットに、積分を足したもの。"""
+    amps = axis.kp * (target_deg - current_deg) - axis.kd * velocity_deg_s + integral_a
+    amps = max(-axis.max_current_a, min(axis.max_current_a, amps))
+    # 範囲の外にいるときは、さらに外へ押さない
+    if current_deg <= axis.min_deg and amps < 0:
+        amps = 0.0
+    if current_deg >= axis.max_deg and amps > 0:
+        amps = 0.0
+    return amps
+
+
 # ============================================================
-# CAN フレームの組み立て・読み取り(セル3:1〜209 と同じ計算)
+# CAN フレームの組み立て・読み取り
 # ============================================================
 
-def output_rpm_to_erpm(output_rpm: float) -> float:
-    """出力軸の回転速度[rpm] → CubeMars の ERPM。セル3:76〜81"""
-    return output_rpm * config.GEAR_RATIO * config.POLE_PAIRS
-
-
-def encode_position_speed(motor_id: int, motor_angle_deg: float,
-                          output_speed_rpm: float, output_accel_rpm_s: float) -> Tuple[int, bytes]:
-    """Position-Speed Loop の指令フレーム (拡張ID, 8バイト) を作る。セル3:88〜201
-
-    速度・加速度はノートブックと同じく 10 で割らずに送る(config.py の【要確認】参照)。
-    """
-    speed_rpm = abs(float(output_speed_rpm))
-    if speed_rpm > config.MAX_OUTPUT_RPM:
-        log.warning("速度 %.1f rpm は上限を超えています。%.1f rpm に制限します。",
-                    speed_rpm, config.MAX_OUTPUT_RPM)
-        speed_rpm = config.MAX_OUTPUT_RPM
-
-    position_cmd = int(round(motor_angle_deg * 10000.0))
-    speed_cmd = int(round(output_rpm_to_erpm(speed_rpm)))
-    accel_cmd = int(round(output_accel_rpm_s * config.GEAR_RATIO * config.POLE_PAIRS))
-    speed_cmd = max(-32768, min(32767, speed_cmd))
-    accel_cmd = max(-32768, min(32767, accel_cmd))
-
-    arbitration_id = (config.CAN_PACKET_SET_POS_SPD << 8) | motor_id
-    data = struct.pack(">ihh", position_cmd, speed_cmd, accel_cmd)
-    return arbitration_id, data
+def encode_current(motor_id: int, current_a: float) -> Tuple[int, bytes]:
+    """電流の指令フレーム (拡張ID, 4バイト) を作る。ノートブックの send_current() と同じ(A × 1000、int32)。"""
+    current_cmd = int(round(float(current_a) * 1000.0))
+    current_cmd = max(-60000, min(60000, current_cmd))
+    arbitration_id = (config.CAN_PACKET_SET_CURRENT << 8) | motor_id
+    return arbitration_id, struct.pack(">i", current_cmd)
 
 
 def decode_feedback(arbitration_id: int, data: bytes) -> Optional[Tuple[int, float]]:
-    """状態フィードバックのフレームなら (モーターID, 絶対角度[deg]) を、違えば None を返す。セル3:35〜68"""
+    """状態フィードバックのフレームなら (モーターID, 絶対角度[deg]) を、違えば None を返す。"""
     function_id = (arbitration_id >> 8) & 0xFF
     motor_id = arbitration_id & 0xFF
     if function_id != config.CAN_FEEDBACK_FUNCTION_ID or len(data) != 8:
@@ -148,24 +166,75 @@ class PythonCanPort:
 # モーターの操作
 # ============================================================
 
+class TrackingError(RuntimeError):
+    """現在角が目標から離れたままになった(安全装置)。"""
+
+
 @dataclass
 class MotorState:
-    running: bool                    # CAN スレッド(保持ループ)が動いているか
+    running: bool                    # CAN スレッド(制御ループ)が動いているか
     error: Optional[str]             # 止まった理由(動いている間は None)
-    target_yaw: float                # 原点からの目標角 [deg]
+    target_yaw: float                # 原点からの目標角 [deg](ゆっくり近づける前の、最終の目標)
     target_pitch: float
     current_yaw: Optional[float]     # 原点からの現在角 [deg]。届いていない・古いときは None
     current_pitch: Optional[float]
+    amps_yaw: float = 0.0            # 最後に送った電流 [A](向きの補正後)
+    amps_pitch: float = 0.0
+
+
+@dataclass
+class _AxisControl:
+    ramp: Optional[float] = None         # 実際に制御に使う目標角(目標へゆっくり近づける)
+    velocity: float = 0.0                # 角速度(フィルター後)[deg/s]
+    integral: float = 0.0                # 積分で足している電流 [A]
+    off_since: Optional[float] = None    # 目標から大きく離れ始めた時刻
+    reverse_since: Optional[float] = None  # 目標へ押しているのに遠ざかり始めた時刻
+    amps: float = 0.0                    # 最後に送った電流
+
+
+def window_velocity(history, window_sec: float) -> Optional[float]:
+    """届いた角度の履歴 [(時刻, 角度), ...](古い順)から、直近 window_sec の幅での角速度 [deg/s]。
+
+    幅が短すぎて(角度がまとめて届いた直後など)計算できないときは None。
+    """
+    if len(history) < 2:
+        return None
+    t1, a1 = history[-1]
+    t0, a0 = history[0]
+    for t, a in history:
+        if t >= t1 - window_sec:
+            t0, a0 = t, a
+            break
+    if t1 - t0 < window_sec * 0.5:
+        # 幅が足りないときは、それより古い角度も使う
+        older = [(t, a) for t, a in history if t < t0]
+        if older:
+            t0, a0 = older[-1]
+    if t1 - t0 < 1e-3:
+        return None
+    return (a1 - a0) / (t1 - t0)
+
+
+TRACE_DIR = Path(__file__).resolve().parent / "logs"
 
 
 class MotorController:
-    def __init__(self, port_factory: Callable[[], object], clock=time.monotonic):
+    def __init__(self, port_factory: Callable[[], object], clock=time.monotonic, trace: bool = False):
+        """trace=True なら、制御の記録(角度・目標・速さ・電流)を logs/motor_trace_<日時>.csv に残す。"""
         self._port_factory = port_factory
         self._clock = clock
         self._lock = threading.Lock()
-        self._target = {YAW.name: 0.0, PITCH.name: 0.0}  # 保持を始めるときに現在角で置き換える
-        self._raw = {YAW.name: None, PITCH.name: None}  # (モーターの絶対角度, 受け取った時刻)
-        self._turn_base = {YAW.name: None, PITCH.name: None}  # 今いる周での原点。保持を始めるときに決める
+        self._target = {YAW.name: 0.0, PITCH.name: 0.0}  # 最終の目標角。制御を始めるときに現在角で置き換える
+        self._raw = {YAW.name: None, PITCH.name: None}   # (モーターの絶対角度, 受け取った時刻)
+        self._history = {axis.name: collections.deque(maxlen=64) for axis in AXES}  # (時刻, 原点からの角度)
+        self._motor_speed = {axis.name: 0.0 for axis in AXES}  # モーターが返す速度 [deg/s](記録用)
+        self._trace_enabled = trace
+        self._trace_file = None
+        self._trace_writer = None
+        self.trace_path: Optional[Path] = None
+        self._ctrl = {axis.name: _AxisControl() for axis in AXES}
+        self._lost_since: Optional[float] = None
+        self._last_step: Optional[float] = None
         self._port = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -182,19 +251,17 @@ class MotorController:
         return self._error
 
     def current_angle(self, axis: Axis) -> Optional[float]:
-        """原点からの現在角 [deg]。届いていない・古いときは None。"""
+        """原点からの現在角 [deg](-180〜+180°)。届いていない・古いときは None。"""
         with self._lock:
             value = self._raw[axis.name]
-            base = self._turn_base[axis.name]
         if value is None or self._clock() - value[1] > config.ANGLE_STALE_SEC:
             return None
-        if base is None:  # 保持を始める前は、-180〜+180° に直して返す
-            return wrap_deg(value[0] - axis.origin_deg)
-        return value[0] - base
+        return wrap_deg(value[0] - axis.origin_deg)
 
     def state(self) -> MotorState:
         with self._lock:
             target = dict(self._target)
+            amps = {name: c.amps for name, c in self._ctrl.items()}
         return MotorState(
             running=self.running,
             error=self._error,
@@ -202,6 +269,8 @@ class MotorController:
             target_pitch=target[PITCH.name],
             current_yaw=self.current_angle(YAW),
             current_pitch=self.current_angle(PITCH),
+            amps_yaw=amps[YAW.name],
+            amps_pitch=amps[PITCH.name],
         )
 
     # ---- 目標角の指定(CAN には CAN スレッドが送る) ----------------------------
@@ -217,7 +286,7 @@ class MotorController:
             self._target[PITCH.name] += d_pitch_deg
 
     def hold_here(self) -> bool:
-        """目標角を現在角に置き換えて、その場で保持する。
+        """目標角を現在角に置き換えて、その場で保持する(ゆっくり近づける途中の目標も現在角にする)。
 
         現在角が分からない軸は目標角を変えない。両方とも置き換えられたら True。
         """
@@ -229,15 +298,16 @@ class MotorController:
                 continue
             with self._lock:
                 self._target[axis.name] = current
+                self._ctrl[axis.name].ramp = current
             replaced += 1
         return replaced == len(AXES)
 
     # ---- 開始・再開・終了 ---------------------------------------------------
 
     def start(self) -> None:
-        """CAN を開いて保持ループを始める。動いていれば何もしない。"""
+        """CAN を開いて制御ループを始める。動いていれば何もしない。"""
         if self.running:
-            log.info("保持ループはすでに動いています。")
+            log.info("制御ループはすでに動いています。")
             return
         if self._port is None:
             self._port = self._port_factory()
@@ -246,21 +316,24 @@ class MotorController:
         with self._lock:  # 前回の角度は使わず、新しく届いた角度から始める
             for axis in AXES:
                 self._raw[axis.name] = None
-                self._turn_base[axis.name] = None
+                self._history[axis.name].clear()
+                self._ctrl[axis.name] = _AxisControl()
+        self._lost_since = None
+        self._last_step = None
         self._thread = threading.Thread(target=self._run, name="can-loop", daemon=True)
         self._thread.start()
         log.info("モーターの角度が届くのを待っています(届いたらその場で保持を始めます)。")
 
     def restart(self) -> None:
-        """通信エラーで止まった後に、接続を開き直して再開する。"""
+        """通信エラーなどで止まった後に、接続を開き直して再開する。"""
         if self.running:
-            log.info("保持ループは動いているので、再開の必要はありません。")
+            log.info("制御ループは動いているので、再開の必要はありません。")
             return
         self._close_port()
         self.start()
 
     def shutdown(self) -> None:
-        """保持ループを止めて CAN を閉じる。何度呼んでもよい。"""
+        """制御ループを止め(電流 0 を送る)、CAN を閉じる。何度呼んでもよい。"""
         self._stop_event.set()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=2.0)
@@ -280,25 +353,57 @@ class MotorController:
 
     # ---- CAN スレッド ------------------------------------------------------
 
+    def _open_trace(self) -> None:
+        if not self._trace_enabled or self._trace_file is not None:
+            return
+        try:
+            TRACE_DIR.mkdir(exist_ok=True)
+            self.trace_path = TRACE_DIR / f"motor_trace_{datetime.datetime.now():%Y%m%d_%H%M%S}.csv"
+            self._trace_file = open(self.trace_path, "w", newline="", encoding="utf-8")
+            self._trace_writer = csv.writer(self._trace_file)
+            header = ["time_s"]
+            for axis in AXES:
+                header += [f"{axis.name}_{k}" for k in ("motor_deg", "angle", "ramp", "target", "velocity",
+                                                         "motor_speed", "integral", "amps")]
+            self._trace_writer.writerow(header)
+            log.info("制御の記録を残します: %s", self.trace_path)
+        except OSError as e:
+            log.warning("制御の記録のファイルを作れませんでした: %s", e)
+            self._trace_file = self._trace_writer = None
+
+    def _close_trace(self) -> None:
+        f, self._trace_file, self._trace_writer = self._trace_file, None, None
+        if f is not None:
+            f.close()
+
     def _run(self) -> None:
+        self._open_trace()
+        try:
+            self._run_loop()
+        finally:
+            self._close_trace()
+
+    def _run_loop(self) -> None:
         try:
             if not self._wait_for_first_feedback():
                 return  # 待っている間に終了を指示された
             self._hold_from_current()
-            log.info("保持ループを開始しました(%.0fms 周期)。", config.HOLD_INTERVAL_SEC * 1000)
+            log.info("制御ループを開始しました(電流による制御、%.0fms 周期)。", config.CONTROL_INTERVAL_SEC * 1000)
             next_tick = time.monotonic()
             while not self._stop_event.is_set():
-                self._send_targets()
-                next_tick += config.HOLD_INTERVAL_SEC
+                self._control_step()
+                next_tick += config.CONTROL_INTERVAL_SEC
                 self._receive_until(next_tick)
-                if time.monotonic() - next_tick > config.HOLD_INTERVAL_SEC:
+                if time.monotonic() - next_tick > config.CONTROL_INTERVAL_SEC * 4:
                     next_tick = time.monotonic()  # 大きく遅れたら周期を取り直す
         except Exception as e:
-            self._error = f"{type(e).__name__}: {e}"
-            log.error("モーターの通信エラーで保持ループが止まりました: %s(R キーで再開)", self._error)
+            self._error = str(e) if isinstance(e, TrackingError) else f"{type(e).__name__}: {e}"
+            log.error("モーターの制御を止めました: %s(R キーで再開)", self._error)
+            self._send_zero()
             self._close_port()
         else:
-            log.info("保持ループを止めました。")
+            self._send_zero()
+            log.info("制御ループを止めました(電流 0 を送りました)。")
 
     def _wait_for_first_feedback(self) -> bool:
         """両方のモーターの角度が届くまで、受信だけを行う。届けば True、終了を指示されたら False。"""
@@ -315,37 +420,126 @@ class MotorController:
         return False
 
     def _hold_from_current(self) -> None:
-        """今いる周での原点を決め、目標角を現在角にする(起動しただけでは動かない)。"""
+        """目標角を現在角にする(起動しただけでは動かない)。"""
+        self._last_step = self._clock()
         for axis in AXES:
             with self._lock:
                 motor_angle = self._raw[axis.name][0]
-                base = turn_base_deg(axis, motor_angle)
-                self._turn_base[axis.name] = base
-                self._target[axis.name] = motor_angle - base
-            if abs(base - axis.origin_deg) > 1.0:
-                log.warning("%s のモーター角度 %+.1f° は原点 %.1f° から一周以上ずれています。"
-                            "%+.1f° を原点として扱います(一周回らないように)。",
-                            axis.name, motor_angle, axis.origin_deg, base)
-            log.info("%s はその場(原点から %+.1f°)で保持を始めます。", axis.name, motor_angle - base)
-
-    def _send_targets(self) -> None:
-        """両方のモーターへ目標角を送る。可動範囲のチェックはここだけで行う。"""
-        for axis in AXES:
+            current = wrap_deg(motor_angle - axis.origin_deg)
             with self._lock:
-                raw = self._target[axis.name]
-                base = self._turn_base[axis.name]
-            clamped, was_clamped = clamp_angle(axis, raw)
+                self._target[axis.name] = current
+                self._ctrl[axis.name] = _AxisControl(ramp=current)
+            log.info("%s はその場(原点から %+.1f°、モーターの角度 %.1f°)で保持を始めます。",
+                     axis.name, current, motor_angle)
+            if not axis.min_deg <= current <= axis.max_deg:
+                log.warning("%s の現在角 %+.1f° は可動範囲(%+.1f〜%+.1f°)の外です。範囲の端までゆっくり戻します。",
+                            axis.name, current, axis.min_deg, axis.max_deg)
+
+    def _control_step(self) -> None:
+        """1周期分:現在角から電流を計算して、両方のモーターへ送る。"""
+        now = self._clock()
+        dt = 0.0 if self._last_step is None else min(now - self._last_step, 0.1)
+        self._last_step = now
+        angles = {axis.name: self.current_angle(axis) for axis in AXES}
+        missing = [name for name, a in angles.items() if a is None]
+        if missing:
+            # 角度が分からないまま力を出さない(ノートブックと同じく両方とも 0)
+            self._send_zero()
+            if self._lost_since is None:
+                self._lost_since = now
+                log.warning("%s の角度が届かないので、電流を 0 にしています。", ", ".join(missing))
+            elif now - self._lost_since > config.FEEDBACK_LOST_SEC:
+                raise ConnectionError(f"{config.FEEDBACK_LOST_SEC:.0f} 秒間 {', '.join(missing)} の角度が届きません")
+            return
+        if self._lost_since is not None:
+            log.info("角度が届くようになったので、制御を再開します。")
+            self._lost_since = None
+
+        for axis in AXES:
+            current = angles[axis.name]
+            with self._lock:
+                raw_target = self._target[axis.name]
+            target, was_clamped = clamp_angle(axis, raw_target)
             if was_clamped:
                 log.warning("%s の目標角 %+.1f° は可動範囲外(%+.1f〜%+.1f°)のため %+.1f° に丸めました。",
-                            axis.name, raw, axis.min_deg, axis.max_deg, clamped)
+                            axis.name, raw_target, axis.min_deg, axis.max_deg, target)
                 with self._lock:
-                    if self._target[axis.name] == raw:  # 読んだ後に変わっていなければ書き戻す
-                        self._target[axis.name] = clamped
-            arbitration_id, data = encode_position_speed(
-                axis.motor_id, base + clamped,
-                config.HOLD_SPEED_RPM, config.HOLD_ACCEL_RPM_S,
-            )
-            self._port.send(arbitration_id, data)
+                    if self._target[axis.name] == raw_target:  # 読んだ後に変わっていなければ書き戻す
+                        self._target[axis.name] = target
+            c = self._ctrl[axis.name]
+            if c.ramp is None:
+                c.ramp = current
+            c.ramp = move_toward(c.ramp, target, config.TARGET_SLEW_RATE_DEG_S * dt)
+
+            with self._lock:
+                history = list(self._history[axis.name])
+            raw_velocity = window_velocity(history, config.VELOCITY_WINDOW_SEC)
+            if raw_velocity is not None:
+                a = config.VELOCITY_FILTER_ALPHA
+                c.velocity = a * raw_velocity + (1.0 - a) * c.velocity
+
+            # 安全装置:目標から大きく離れたままなら止める
+            if abs(c.ramp - current) > config.TRACKING_ERROR_LIMIT_DEG:
+                if c.off_since is None:
+                    c.off_since = now
+                elif now - c.off_since > config.TRACKING_ERROR_SEC:
+                    raise TrackingError(
+                        f"{axis.name} が目標({c.ramp:+.1f}°)から {config.TRACKING_ERROR_LIMIT_DEG:.0f}° 以上離れたまま"
+                        f"(現在 {current:+.1f}°)だったので、力を抜きました。"
+                        f"電流の向き({axis.name.upper()}_CURRENT_SIGN)、引っかかり、重さに対して電流が足りているかを確認")
+            else:
+                c.off_since = None
+
+            # 積分:目標の近くで止まっているのにずれたまま(重さなど)のとき、少しずつ電流を足す
+            if axis.ki > 0:
+                if abs(c.ramp - current) < config.KI_ZONE_DEG:
+                    c.integral += axis.ki * (c.ramp - current) * dt
+                c.integral = max(-axis.ki_max_a, min(axis.ki_max_a, c.integral))
+            amps = hold_current(axis, current, c.ramp, c.velocity, c.integral)
+            # 安全装置(逆走):目標へ向けて押しているのに、目標から遠ざかっている
+            error = c.ramp - current
+            moving_away = c.velocity * (1.0 if error > 0 else -1.0) < -config.REVERSE_MIN_SPEED_DEG_S
+            pushing_toward = amps * error > 0
+            if abs(error) > config.REVERSE_MIN_ERROR_DEG and moving_away and pushing_toward:
+                if c.reverse_since is None:
+                    c.reverse_since = now
+                elif now - c.reverse_since > config.REVERSE_SEC:
+                    raise TrackingError(
+                        f"{axis.name} が目標({c.ramp:+.1f}°)へ向けて電流を出しているのに、逆向きに動きました"
+                        f"(現在 {current:+.1f}°、{c.velocity:+.0f}°/s)。力を抜きました。"
+                        f"電流の向き({axis.name.upper()}_CURRENT_SIGN)が逆か、重さに対して電流が足りないかを確認")
+            else:
+                c.reverse_since = None
+            amps *= axis.current_sign
+            self._port.send(*encode_current(axis.motor_id, amps))
+            with self._lock:
+                c.amps = amps
+
+        if self._trace_writer is not None:
+            row = [f"{now:.4f}"]
+            for axis in AXES:
+                c = self._ctrl[axis.name]
+                with self._lock:
+                    raw = self._raw[axis.name]
+                    target = self._target[axis.name]
+                    speed = self._motor_speed[axis.name]
+                row += [f"{raw[0]:.1f}", f"{angles[axis.name]:.2f}", f"{c.ramp:.2f}", f"{target:.2f}",
+                        f"{c.velocity:.1f}", f"{speed:.1f}", f"{c.integral:.3f}", f"{c.amps:.3f}"]
+            self._trace_writer.writerow(row)
+
+    def _send_zero(self) -> None:
+        """両方のモーターに電流 0 を送る(力を抜く)。送れなくても止めない。"""
+        port = self._port
+        if port is None:
+            return
+        for axis in AXES:
+            try:
+                port.send(*encode_current(axis.motor_id, 0.0))
+            except Exception as e:
+                log.warning("%s に電流 0 を送れませんでした: %s", axis.name, e)
+                return
+            with self._lock:
+                self._ctrl[axis.name].amps = 0.0
 
     def _receive_until(self, deadline: float) -> None:
         while True:
@@ -364,5 +558,9 @@ class MotorController:
         axis = AXIS_BY_ID.get(motor_id)
         if axis is None:
             return
+        now = self._clock()
+        speed_erpm = int.from_bytes(data[2:4], byteorder="big", signed=True) * 10.0
         with self._lock:
-            self._raw[axis.name] = (motor_angle_deg, self._clock())
+            self._motor_speed[axis.name] = speed_erpm / _POLE_PAIRS / _GEAR_RATIO * 6.0
+            self._raw[axis.name] = (motor_angle_deg, now)
+            self._history[axis.name].append((now, wrap_deg(motor_angle_deg - axis.origin_deg)))

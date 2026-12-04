@@ -252,9 +252,9 @@ class Screen:
         else:
             lines.append((f"モーター保持ループ: 停止  {m.error or ''}  → R で再開", RED))
         lines.append((f"  yaw   目標 {self._angle(m.target_yaw)}  現在 {self._angle(m.current_yaw)}"
-                      f"   (範囲 {config.YAW_MIN_DEG:+.0f}〜{config.YAW_MAX_DEG:+.0f}°)", WHITE))
+                      f"  電流 {m.amps_yaw:+.2f}A   (範囲 {config.YAW_MIN_DEG:+.0f}〜{config.YAW_MAX_DEG:+.0f}°)", WHITE))
         lines.append((f"  pitch 目標 {self._angle(m.target_pitch)}  現在 {self._angle(m.current_pitch)}"
-                      f"   (範囲 {config.PITCH_MIN_DEG:+.0f}〜{config.PITCH_MAX_DEG:+.0f}°)", WHITE))
+                      f"  電流 {m.amps_pitch:+.2f}A   (範囲 {config.PITCH_MIN_DEG:+.0f}〜{config.PITCH_MAX_DEG:+.0f}°)", WHITE))
 
         if f.error:
             lines.append((f"Arduino: 受信エラー  {f.error}", RED))
@@ -321,16 +321,19 @@ def parse_args(argv=None):
     parser.add_argument("--no-camera", action="store_true", help="カメラを使わない(発射機の操作だけ)")
     parser.add_argument("--camera-file", type=Path, default=None, metavar="VIDEO",
                         help="カメラの代わりに動画ファイルを使う(カメラなしで確認する用)")
+    parser.add_argument("--motor-trace", action="store_true",
+                        help="モーターの制御の記録(角度・目標・速さ・電流)を logs/motor_trace_<日時>.csv に残す")
     return parser.parse_args(argv)
 
 
 def build_launcher(args) -> Launcher:
+    trace = getattr(args, "motor_trace", False)
     if args.mock:
         import mock
-        motors = MotorController(lambda: mock.FakeCanPort(fail_after_sec=args.mock_can_fail_after))
+        motors = MotorController(lambda: mock.FakeCanPort(fail_after_sec=args.mock_can_fail_after), trace=trace)
         feeder = Feeder(mock.FakeArduinoSerial)
     else:
-        motors = MotorController(lambda: PythonCanPort(channel=args.can_channel))
+        motors = MotorController(lambda: PythonCanPort(channel=args.can_channel), trace=trace)
         feeder = Feeder(lambda: open_serial(args.serial_port))
     return Launcher(motors, feeder)
 

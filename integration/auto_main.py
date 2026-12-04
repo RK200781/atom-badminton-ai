@@ -200,6 +200,8 @@ def parse_args(argv=None):
     parser.add_argument("--camera-file", type=Path, default=None, metavar="VIDEO",
                         help="カメラの代わりに動画ファイルを使う")
     parser.add_argument("--no-record", action="store_true", help="録画しない")
+    parser.add_argument("--motor-trace", action="store_true",
+                        help="モーターの制御の記録(角度・目標・速さ・電流)を logs/motor_trace_<日時>.csv に残す")
     parser.add_argument("--shots-dir", type=Path, default=config.SHOTS_DIR,
                         help=f"発射の記録と録画のフォルダ(学習はここの shots_*.csv すべてから)。既定: {config.SHOTS_DIR}")
     args = parser.parse_args(argv)

@@ -86,5 +86,56 @@ class EndToEndMockTest(unittest.TestCase):
             launcher.shutdown()
 
 
+
+class FakeMotorControlTest(unittest.TestCase):
+    """偽物のモーター(電流に比例した速さで回る)と、電流による制御の組み合わせ。"""
+
+    def run_motors(self, port, seconds, target=None):
+        motors = MotorController(lambda: port)
+        motors.start()
+        try:
+            self.assertTrue(wait_until(lambda: len(port.sent) > 0))   # 制御が始まってから
+            if target is not None:
+                motors.set_target(*target)
+            time.sleep(seconds)
+            return motors.state(), motors
+        finally:
+            motors.shutdown()
+
+    def test_start_does_not_move(self):
+        port = mock.FakeCanPort(initial_yaw_deg=5.0, initial_pitch_deg=-14.9)
+        state, _ = self.run_motors(port, 0.5)
+        self.assertAlmostEqual(port.angle(config.PITCH_ID) - config.PITCH_ORIGIN_DEG, -14.9, delta=0.5)
+        self.assertAlmostEqual(port.angle(config.YAW_ID) - config.YAW_ORIGIN_DEG, 5.0, delta=0.5)
+
+    def test_aim_reaches_target(self):
+        port = mock.FakeCanPort(initial_yaw_deg=0.0, initial_pitch_deg=0.0)
+        state, _ = self.run_motors(port, 1.5, target=(10.0, -10.0))   # 15°/s で近づくので 1 秒ほどかかる
+        self.assertAlmostEqual(state.current_yaw, 10.0, delta=1.0)
+        self.assertAlmostEqual(state.current_pitch, -10.0, delta=1.0)
+
+    def test_one_turn_offset_does_not_spin(self):
+        port = mock.FakeCanPort(initial_yaw_deg=3.0, initial_pitch_deg=-5.0, turn_offset_deg=360.0)
+        state, _ = self.run_motors(port, 0.5)
+        self.assertAlmostEqual(port.angle(config.PITCH_ID) - config.PITCH_ORIGIN_DEG, -5.0, delta=0.5)
+        self.assertAlmostEqual(state.current_pitch, -5.0, delta=0.5)
+
+    def test_reversed_motor_is_stopped_by_safety(self):
+        # 電流の向きが逆のモーター:目標から離れていくので、安全装置が止めて電流 0 にする
+        port = mock.FakeCanPort(initial_yaw_deg=0.0, initial_pitch_deg=0.0, reversed_ids=[config.PITCH_ID])
+        motors = MotorController(lambda: port)
+        motors.start()
+        try:
+            self.assertTrue(wait_until(lambda: len(port.sent) > 0))
+            motors.set_target(0.0, 5.0)
+            self.assertTrue(wait_until(lambda: not motors.running, timeout=5.0))
+            self.assertIn("PITCH_CURRENT_SIGN", motors.error)
+            self.assertIn("逆向き", motors.error)
+            # 範囲の外まで押し続けていない(ソフトリミットと安全装置)
+            self.assertGreater(port.angle(config.PITCH_ID) - config.PITCH_ORIGIN_DEG, -40.0)
+        finally:
+            motors.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
