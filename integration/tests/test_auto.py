@@ -407,6 +407,7 @@ class FakeLauncher:
         self.target = [0.0, 0.0]
         self.current = [0.0, 0.0]
         self.aims = []
+        self.speeds = []
         self.fires = 0
 
     def aim(self, yaw, pitch):
@@ -414,6 +415,10 @@ class FakeLauncher:
         self.target = [yaw, pitch]
         if self.settle:
             self.current = [yaw, pitch]
+
+    def set_speed(self, speed):
+        self.speeds.append(speed)
+        self.speed = speed
 
     def fire(self):
         if self.fire_reasons:
@@ -473,7 +478,9 @@ class AutoControllerTest(unittest.TestCase):
         st = self.step(n=5)
         yaw, pitch = self.launcher.aims[-1]
         self.assertAlmostEqual(yaw, math.degrees(math.atan2(50.0, 400.0)), delta=0.01)
-        self.assertLess(pitch, 0)
+        # 強さも自動で選ばれ、その強さでの pitch に合わせる
+        self.assertEqual(self.launcher.speeds, [self.ctl.model.choose_speed(50.0, 375.0)[0]])
+        self.assertAlmostEqual(pitch, self.ctl.model.solve(50.0, 375.0, self.launcher.speed).pitch_deg, delta=0.01)
         self.assertTrue(st.settled)
         # 同じ位置なら送り直さない(不感帯)
         n = len(self.launcher.aims)
@@ -498,7 +505,8 @@ class AutoControllerTest(unittest.TestCase):
         self.step(n=40)   # 2 秒止まっている
         self.assertEqual(self.launcher.fires, 1)
         shot = self.log.get(None)
-        self.assertEqual((shot.trigger, shot.speed, shot.session, shot.video_frame), ("auto", 2, "s1", 123))
+        expected_speed = self.ctl.model.choose_speed(50.0, 375.0)[0]   # 強さも自動で選ぶ
+        self.assertEqual((shot.trigger, shot.speed, shot.session, shot.video_frame), ("auto", expected_speed, "s1", 123))
         self.assertAlmostEqual(shot.person_distance_cm, math.hypot(50.0, 400.0), delta=0.01)
         # 間隔を空ける
         self.step(n=20)
@@ -541,6 +549,20 @@ class AutoControllerTest(unittest.TestCase):
         self.assertNotEqual(self.launcher.aims[-1], first)
         self.assertAlmostEqual(st.person[1], 600.0)
         self.assertIn(REASON_PERSON_MOVING, st.auto_fire_reasons)   # 狙い直した直後は撃たない
+
+    def test_auto_speed_follows_person_and_stops_with_roller(self):
+        self.ctl.toggle_aim()
+        self.step(person_xz=(0.0, 250.0), n=20)
+        near = self.launcher.speed
+        self.step(person_xz=(0.0, 700.0), n=20)            # 遠くへ動いた → 狙い直して強さも選び直す
+        self.assertGreater(self.launcher.speed, near)
+        self.assertEqual(self.launcher.speed, self.ctl.model.choose_speed(0.0, 700.0)[0])
+        n = len(self.launcher.speeds)
+        self.step(person_xz=(0.0, 720.0), n=20)            # 揺れの範囲 → 選び直さない
+        self.assertEqual(len(self.launcher.speeds), n)
+        self.launcher.speed = 0                             # 手でローラーを止めた(自動狙いのまま)
+        self.step(person_xz=(0.0, 250.0), n=20)
+        self.assertEqual(self.launcher.speed, 0)           # 勝手に回し直さない
 
     def test_fire_aborts_when_launcher_refuses(self):
         self.launcher.fire_reasons = ["シャトルを検知していません"]
@@ -650,12 +672,12 @@ class AutoControllerTest(unittest.TestCase):
 
     def test_toggle_arc_reaims_and_is_recorded(self):
         self.ctl.toggle_aim()
-        self.step(person_xz=(0.0, 400.0), n=5)
-        low_pitch = self.launcher.aims[-1][1]
+        low_pitch = self.step(person_xz=(0.0, 400.0), n=5).solution.pitch_deg
         self.ctl.toggle_arc()
         st = self.step(person_xz=(0.0, 400.0), n=5)
         self.assertEqual(st.arc, ballistics.ARC_HIGH)
         self.assertLess(self.launcher.aims[-1][1], low_pitch - 10.0)
+        self.assertEqual(self.launcher.speed, self.ctl.model.choose_speed(0.0, 400.0, ballistics.ARC_HIGH)[0])
         self.step(person_xz=(0.0, 400.0), n=20)
         self.assertEqual(self.ctl.fire("key").arc, ballistics.ARC_HIGH)
         self.ctl.toggle_arc()

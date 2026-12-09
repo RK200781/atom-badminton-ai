@@ -12,6 +12,8 @@
 手動版(main.py)のキー操作はすべてそのまま使える。追加のキー:
     M        自動狙い オン/オフ(人に向けて yaw・pitch を合わせる)
     F        自動発射 オン/オフ(自動狙いがオンのときだけ。人が止まっていて狙いが合ったら撃つ)
+自動狙いがオンの間は、強さ(ローラー)も、狙う立ち位置が変わるたびに学習した速さから自動で選ぶ(aiming.choose_speed)。
+5 キー(ローラー停止)とスペースで自動狙い・自動発射とも切れる。
     H        弾道 低い(ドライブ)⇔ 高い(ロブ)
     Z/X/C    直前の発射の結果:足りない / ちょうど / 超えた
 W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。スペース(停止)で自動狙い・自動発射とも切れる。
@@ -248,6 +250,8 @@ def handle_auto_key(controller: AutoController, launcher, key: int):
         controller.disable("手で向きを変えたため")
     elif ch == " ":
         controller.disable("停止したため")
+    elif ch == "5":   # ローラー停止。自動狙いのままだと、狙い直すときに強さを選んでローラーが回り直すので切る
+        controller.disable("ローラーを止めたため")
     return manual.handle_key(launcher, key)
 
 

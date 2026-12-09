@@ -245,24 +245,46 @@ class RealLauncherTest(unittest.TestCase):
 
 
 class ChooseSpeedTest(unittest.TestCase):
-    def test_weakest_speed_that_reaches(self):
+    def test_farther_needs_stronger_and_keeps_margin(self):
+        import ballistics
         from aiming import AimModel
         m = AimModel()
         picks = [m.choose_speed(0.0, z)[0] for z in (300.0, 600.0, 900.0, 1200.0, 3000.0)]
         self.assertEqual(picks, sorted(picks))          # 遠いほど強く(弱くはならない)
         self.assertEqual(m.choose_speed(0.0, 100000.0)[0], 3)   # どれでも届かない → 一番強い
-        for z in (300.0, 600.0, 900.0):
+        for z in (250.0, 300.0, 400.0, 600.0):
             speed, why = m.choose_speed(0.0, z)
+            if "余裕を持って" not in why:
+                continue
             sol = m.solve(0.0, z, speed)
-            if "届く一番弱い" in why:
-                self.assertFalse(any("届きません" in w or "近すぎ" in w for w in sol.warnings))
-                weaker = [s for s in (1, 2, 3) if s < speed]
-                for s in weaker:                         # それより弱い強さでは届かない
-                    ws = m.solve(0.0, z, s)
-                    ok = (ws.pitch_deg is not None and not any("届きません" in w or "近すぎ" in w for w in ws.warnings)
-                          and abs(ws.predicted_distance_cm - ws.target_distance_cm) <= config.AUTO_SPEED_TOLERANCE_CM)
-                    self.assertFalse(ok)
+            self.assertLessEqual(sol.target_distance_cm,
+                                 config.AUTO_SPEED_MAX_REACH * ballistics.max_range_cm(sol.launch_speed_ms) + 1e-6)
+            for weaker in (s for s in (1, 2, 3) if s < speed):     # それより弱い強さでは余裕がない
+                ws = m.solve(0.0, z, weaker)
+                self.assertTrue(any("届きません" in w for w in ws.warnings)
+                                or ws.target_distance_cm > config.AUTO_SPEED_MAX_REACH
+                                * ballistics.max_range_cm(ws.launch_speed_ms))
 
+    def test_prefers_learned_speed_and_keeps_current(self):
+        import ballistics
+        from aiming import AimModel
+        m = AimModel()
+
+        def has_margin(z, speed):
+            sol = m.solve(0.0, z, speed)
+            return not sol.warnings and sol.target_distance_cm <= config.AUTO_SPEED_MAX_REACH * ballistics.max_range_cm(
+                sol.launch_speed_ms) and abs(sol.predicted_distance_cm - sol.target_distance_cm) \
+                <= config.AUTO_SPEED_TOLERANCE_CM
+
+        # 2つの強さが両方とも余裕を持って届く立ち位置
+        z, weak, strong = next((z, a, a + 1) for z in range(150, 800, 5) for a in (1, 2)
+                               if has_margin(z, a) and has_margin(z, a + 1))
+        self.assertEqual(m.choose_speed(0.0, z)[0], weak)                    # 学習が無ければ、余裕のある一番弱い強さ
+        self.assertEqual(m.choose_speed(0.0, z, current=strong)[0], strong)  # 今の強さも同じ順位ならそのまま
+        m.state.speed_counts[strong] = config.AUTO_SPEED_MIN_SHOTS
+        speed, why = m.choose_speed(0.0, z)
+        self.assertEqual(speed, strong)                                      # 学習済みの強さを優先
+        self.assertIn("学習済み", why)
 
 class AutoMainVoiceTest(unittest.TestCase):
     def test_args(self):

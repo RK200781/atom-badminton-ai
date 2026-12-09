@@ -160,13 +160,23 @@ class AimModel:
         predicted = ballistics.table_range_cm(-pitch, v0)
         return AimSolution(yaw, pitch, person_yaw, person_dist, target, predicted, v0, warnings)
 
-    def choose_speed(self, X_cm: float, Z_cm: float, arc: str = ballistics.ARC_LOW):
-        """人の立ち位置に届く強さ(1〜3)を選ぶ。届くもののうち一番弱いもの(安全側)。
+    def choose_speed(self, X_cm: float, Z_cm: float, arc: str = ballistics.ARC_LOW,
+                     current: Optional[int] = None):
+        """人の立ち位置に向けて撃つ強さ(1〜3)を、学習した発射の速さから選ぶ → (強さ, 説明)。
 
-        (強さ, 説明) を返す。どれでも届かなければ一番強いもの、どれでも近すぎれば一番弱いもの。
+        強さごとの速さは、これまでの発射の結果から学習した値(self.state)を使う。選ぶ順:
+          1. 届く距離の AUTO_SPEED_MAX_REACH 以内で、学習した件数が AUTO_SPEED_MIN_SHOTS 以上 → 一番弱いもの
+             (届く限界の近くは、速さの見積もりが少し違うだけで届かなくなり、立ち位置の揺れで pitch も
+             大きく動くので避ける。学習した件数が多い強さは、速さの見積もりが確かなので優先する)
+          2. 届く距離の AUTO_SPEED_MAX_REACH 以内 → 一番弱いもの
+          3. 届くが限界に近い → 一番強いもの(一番余裕がある)
+          4. どれでも届かなければ一番強いもの、どれでも近すぎれば一番弱いもの
+        current(今の強さ)が、選んだのと同じ順位に入っていれば、ローラーの回転を変えないように今の強さのままにする。
         """
         speeds = sorted(s for s in self.state.speeds_ms if s in (1, 2, 3))
-        too_far = []
+        if not speeds:
+            return current, "強さの値がありません"
+        margin, reach, too_far = [], [], []
         for speed in speeds:
             sol = self.solve(X_cm, Z_cm, speed, arc)
             if sol.pitch_deg is None:
@@ -180,8 +190,28 @@ class AimModel:
             if sol.predicted_distance_cm is not None and not math.isnan(sol.predicted_distance_cm) \
                     and abs(sol.predicted_distance_cm - sol.target_distance_cm) > config.AUTO_SPEED_TOLERANCE_CM:
                 continue
-            return speed, f"発射口から {sol.person_distance_cm / 100:.1f}m に届く一番弱い強さ"
-        if speeds and len(too_far) == len(speeds):
+            max_range = ballistics.max_range_cm(sol.launch_speed_ms)
+            if not math.isnan(max_range) and sol.target_distance_cm <= config.AUTO_SPEED_MAX_REACH * max_range:
+                margin.append(speed)
+            else:
+                reach.append(speed)
+        learned = [s for s in margin if self.state.speed_counts.get(s, 0) >= config.AUTO_SPEED_MIN_SHOTS]
+        dist = person_from_muzzle(X_cm, Z_cm)[1] / 100
+        tiers = [   # (候補, 選ぶ強さ, 条件, 今の強さが候補なら そのままにするか)
+            (learned, learned[:1], "余裕を持って届く・学習済み", True),
+            (margin, margin[:1], "余裕を持って届く", True),
+            (reach, reach[-1:], "届くが限界に近い", False),
+        ]
+        for group, pick, label, keep in tiers:
+            if not group:
+                continue
+            if keep and current in group:
+                return current, f"発射口から {dist:.1f}m。今の強さ {current} も「{label}」なのでそのまま"
+            speed = pick[0]
+            which = "一番強い" if group is reach else "一番弱い"
+            return speed, (f"発射口から {dist:.1f}m に「{label}」強さのうち{which}もの"
+                           f"(学習した速さ {self.state.speeds_ms[speed]:.1f}m/s、{self.state.speed_counts.get(speed, 0)}件)")
+        if len(too_far) == len(speeds):
             return speeds[-1], "どの強さでも届かないので、一番強い強さ"
         return speeds[0], "ちょうど合う強さがないので、一番弱い強さ"
 

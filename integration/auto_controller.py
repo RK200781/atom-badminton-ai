@@ -86,6 +86,7 @@ class AutoController:
         self._smoothed = None
         self._aim_point = None          # 狙っている立ち位置 (X, Z)。ならした位置が大きく動くまで変えない
         self._aim_since = None          # _aim_point を決めた時刻
+        self._speed_for = None          # 強さを選んだときの _aim_since(狙う立ち位置が変わったら選び直す)
         self._pending: List[_PendingCatch] = []
         self.model.learn(self.shot_log.all())
         log.info("学習した値: %s", self.model.describe())
@@ -94,8 +95,12 @@ class AutoController:
 
     def toggle_aim(self) -> None:
         self.aim_enabled = not self.aim_enabled
-        if not self.aim_enabled:
+        if self.aim_enabled:
+            self.speed_pending = True   # 強さも自動で決める(ローラーが止まっていれば、人を見つけたら回し始める)
+            self._speed_for = None
+        else:
             self.fire_enabled = False
+            self.speed_pending = False
         log.info("自動狙い: %s", "オン" if self.aim_enabled else "オフ")
 
     def toggle_fire(self) -> None:
@@ -109,6 +114,7 @@ class AutoController:
         """弾道を 低い(ドライブ)⇔ 高い(ロブ)で切り替える。自動狙いがオンなら、すぐに狙い直す。"""
         self.arc = ballistics.ARC_HIGH if self.arc == ballistics.ARC_LOW else ballistics.ARC_LOW
         log.info("弾道: %s", ballistics.ARC_LABELS[self.arc])
+        self._speed_for = None   # 弾道で届く範囲が変わるので、強さも選び直す
 
     def enable_auto(self, why: str, pick_speed: bool = False) -> None:
         """自動狙いと自動発射をオンにする(M と F を押したのと同じ)。音声の「スタート」から使う。
@@ -118,6 +124,7 @@ class AutoController:
         if not (self.aim_enabled and self.fire_enabled):
             self.aim_enabled = self.fire_enabled = True
             log.info("自動狙い・自動発射をオンにしました(%s)。", why)
+        self._speed_for = None   # 人がいれば、すぐに立ち位置から強さを選び直す
         if pick_speed:
             self.speed_pending = True
             log.info("強さは、人を見つけたら立ち位置から自動で決めます。")
@@ -128,10 +135,25 @@ class AutoController:
             self.aim_enabled = self.fire_enabled = False
             log.info("自動狙い・自動発射をオフにしました(%s)。", why)
 
-    def _pick_speed(self, status) -> None:
-        """人の立ち位置から強さを決めて設定する(1 回だけ)。"""
-        speed, why = self.model.choose_speed(*self._aim_point, self.arc)
+    def _auto_speed(self, status) -> None:
+        """自動狙いの間、狙う立ち位置が変わるたびに、学習した速さから強さを選んで設定する。
+
+        ローラーが止まっている(強さ 0、停止の後)ときは、オンにした直後(speed_pending)だけ回し始める。
+        手で 2/3/4 キーで強さを変えても、次に狙い直すときに選び直す。
+        """
+        if not self.aim_enabled or self._aim_point is None or not status.motors.running:
+            return
+        if self._speed_for == self._aim_since:
+            return
+        current = status.feeder.speed if status.feeder.speed in (1, 2, 3) else None
+        if not self.speed_pending and (current is None or getattr(status, "locked", False)):
+            return
+        self._speed_for = self._aim_since
         self.speed_pending = False
+        speed, why = self.model.choose_speed(*self._aim_point, self.arc, current=current)
+        if speed is None or speed == current:
+            log.info("強さは %s のまま:%s。", current, why)
+            return
         self.launcher.set_speed(speed)
         log.info("強さを自動で %d(%s)にしました:%s。", speed, config.SPEED_LABELS[speed], why)
 
@@ -193,8 +215,9 @@ class AutoController:
         self._update_aim_point(now)
         self._judge_pending(now)
         status = self.launcher.status()
-        if self.speed_pending and self._aim_point is not None and status.motors.running:
-            self._pick_speed(status)
+        before = status.feeder.speed
+        self._auto_speed(status)
+        if self.launcher.status().feeder.speed != before:
             status = self.launcher.status()
         speed = status.feeder.speed
         self._solution = self.model.solve(*self._aim_point, speed, self.arc) if self._aim_point else None
