@@ -1,0 +1,416 @@
+# -*- coding: utf-8 -*-
+"""Gemini Live との会話(声をそのまま送り、声で返事をもらう。auto_main.py --voice で使う)。
+
+    live = GeminiLive(load_gemini_config(), on_audio_out=player.play_pcm16, on_interrupted=player.clear)
+    live.start()                         # 別スレッドで asyncio を動かし、つながるまで・切れたらつなぎ直す
+    live.feed_audio(samples)             # 受信スレッドから。StickS3 の 16kHz・16bit をそのまま送る
+    for ev in live.events(): ...         # メインループで、待たずに取り出す(LiveEvent)
+    live.send_tool_result(call, accepted, detail)   # start_launcher / stop_launcher の結果を返す
+    live.reconnect("返事が来ない")       # 今の接続を切って、つなぎ直す
+    live.stop()
+
+発射機を動かすのはここではない:Gemini が start_launcher / stop_launcher を呼ぶと TOOL のイベントになり、
+メインループが VoiceControl で処理して、結果を send_tool_result() で返す。
+
+接続が約 10 分で切られる(GoAway)のは予定どおりの切断として、続きの番号(session resumption)で
+すぐつなぎ直す(DISCONNECTED の planned=True。安全策への切り替えはしない)。
+長く話しても切れないよう、古い会話は自動で縮める(context window compression)。
+
+**API キーは、画面・ログ・イベントの文に出さない**(llm.redact で伏せ字にする)。
+"""
+
+import asyncio
+import logging
+import queue
+import threading
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import settings
+from .llm import GeminiConfig, classify_error, redact
+
+log = logging.getLogger("voice.live")
+for _name in ("websockets", "google_genai", "httpx"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
+# 状態
+STATE_STOPPED = "停止"
+STATE_NO_KEY = "キーなし"
+STATE_CONNECTING = "接続中"
+STATE_CONNECTED = "接続済み"
+STATE_WAITING = "つなぎ直し待ち"
+
+# イベントの種類
+CONNECTED = "connected"
+DISCONNECTED = "disconnected"
+HEARD = "heard"                 # Gemini が聞き取った文(少しずつ届く)
+REPLY = "reply"                 # Gemini の返事(声が届き始めた、または返事の文字起こし)
+TOOL = "tool"                   # start_launcher / stop_launcher が呼ばれた
+TURN_DONE = "turn_done"
+INTERRUPTED = "interrupted"     # 話しかけられて、返事を途中でやめた
+
+# Gemini に渡す関数
+TOOL_START = "start_launcher"
+TOOL_STOP = "stop_launcher"
+TOOL_KINDS = {TOOL_START: "start", TOOL_STOP: "stop"}
+FUNCTION_DECLARATIONS = [
+    {"name": TOOL_START,
+     "description": "シャトル発射機の自動狙い・自動発射を始める。選手がはっきり始めてほしいと言ったときだけ呼ぶ。"},
+    {"name": TOOL_STOP,
+     "description": "シャトル発射機をすぐ止める(ローラー停止・発射不可)。止めてほしいと聞こえたらすぐ呼ぶ。"},
+]
+
+
+@dataclass
+class ToolCall:
+    call_id: str
+    name: str
+    kind: str                   # "start" / "stop"(知らない関数なら "")
+    received_time: float        # monotonic
+    connection: int             # どの接続で届いたか(つなぎ直した後の古い呼び出しには返さない)
+
+
+@dataclass
+class LiveEvent:
+    kind: str
+    time: float                 # monotonic
+    text: str = ""
+    call: ToolCall = None
+    planned: bool = False       # DISCONNECTED:予定どおりの切断(GoAway)ですぐつなぎ直す
+
+
+@dataclass
+class LiveStatus:
+    state: str
+    model: str
+    error: str = ""             # 最後に切れた・つながらなかった理由(伏せ字済み)
+    connected_since: float = None
+    connections: int = 0        # つながった回数
+    audio_sent: int = 0         # 送った音声のパケット数
+    audio_dropped: int = 0      # 送りきれずに捨てた数
+
+
+def build_live_config(handle: str = None, system_prompt: str = settings.GEMINI_LIVE_SYSTEM_PROMPT,
+                      language: str = settings.GEMINI_LIVE_LANGUAGE, voice: str = settings.GEMINI_LIVE_VOICE) -> dict:
+    """client.aio.live.connect(config=...) に渡す設定(google-genai は dict でも受け付ける)。"""
+    config = {
+        "response_modalities": ["AUDIO"],
+        "system_instruction": system_prompt,
+        "tools": [{"function_declarations": FUNCTION_DECLARATIONS}],
+        "input_audio_transcription": {},
+        "output_audio_transcription": {},
+        "context_window_compression": {"sliding_window": {}},
+        "session_resumption": {"handle": handle} if handle else {},
+    }
+    speech = {}
+    if language:
+        speech["language_code"] = language
+    if voice:
+        speech["voice_config"] = {"prebuilt_voice_config": {"voice_name": voice}}
+    if speech:
+        config["speech_config"] = speech
+    return config
+
+
+def default_connect(cfg: GeminiConfig, config: dict):
+    """本物の Gemini Live につなぐ(async with で使うもの)を返す。テストでは偽物に差し替える。"""
+    from google import genai
+    client = genai.Client(api_key=cfg.api_key, http_options={"api_version": "v1beta"})
+    return client.aio.live.connect(model=cfg.live_model, config=config)
+
+
+class _PlannedEnd(Exception):
+    """GoAway を受け取った(予定どおりの切断)。"""
+
+
+class GeminiLive:
+    def __init__(self, cfg: GeminiConfig, on_audio_out=None, on_interrupted=None, connect=None,
+                 clock=time.monotonic, retry_sec=settings.GEMINI_LIVE_RETRY_SEC,
+                 connect_timeout_sec=settings.GEMINI_LIVE_CONNECT_TIMEOUT_SEC):
+        self.cfg = cfg
+        self._on_audio_out = on_audio_out
+        self._on_interrupted = on_interrupted
+        self._connect = connect or default_connect
+        self._clock = clock
+        self._retry = tuple(retry_sec) or (1.0,)
+        self._connect_timeout = connect_timeout_sec
+        self._events: "queue.Queue[LiveEvent]" = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread = None
+        self._loop = None
+        self._stop_ev = None        # asyncio.Event(ループの中で作る)
+        self._drop_ev = None        # 今の接続を切る
+        self._drop_reason = ""
+        self._session = None
+        self._connection = 0
+        self._audio_q = None
+        self._handle = None         # 続きの番号(session resumption)
+        self._stopping = False
+        self._status = LiveStatus(state=STATE_STOPPED if cfg.has_key else STATE_NO_KEY, model=cfg.live_model)
+        self._turn_replied = False
+        self._status_connections_changed = False   # 直前の _run_connection() で一度でもつながったか
+
+    # ---- メインスレッドから ----
+
+    def start(self) -> None:
+        if not self.cfg.has_key:
+            log.warning("Gemini の API キーがないので、Gemini Live は使いません(Whisper のスタート・ストップだけ)。")
+            return
+        self._stopping = False
+        self._thread = threading.Thread(target=self._thread_main, name="gemini-live", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stopping = True
+        loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._wake_for_stop)
+            except RuntimeError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout)
+        self._set(state=STATE_STOPPED if self.cfg.has_key else STATE_NO_KEY, connected_since=None)
+
+    def reconnect(self, reason: str) -> None:
+        """今の接続を切って、つなぎ直す(返事が来ないときなど)。"""
+        loop = self._loop
+        if loop is None:
+            return
+        def drop():
+            if self._drop_ev is not None and not self._drop_ev.is_set():
+                self._drop_reason = reason
+                self._drop_ev.set()
+        try:
+            loop.call_soon_threadsafe(drop)
+        except RuntimeError:
+            pass
+
+    @property
+    def connected(self) -> bool:
+        return self._session is not None
+
+    def events(self):
+        while True:
+            try:
+                yield self._events.get_nowait()
+            except queue.Empty:
+                return
+
+    def status(self) -> LiveStatus:
+        with self._lock:
+            return LiveStatus(**self._status.__dict__)
+
+    # ---- 受信スレッドから ----
+
+    def feed_audio(self, samples) -> None:
+        """StickS3 の音(int16・16kHz)を送る。つながっていなければ捨てる。"""
+        loop, q = self._loop, self._audio_q
+        if self._session is None or loop is None or q is None:
+            return
+        data = np.asarray(samples, "<i2").tobytes()
+        try:
+            loop.call_soon_threadsafe(self._enqueue, q, data)
+        except RuntimeError:
+            pass
+
+    def _enqueue(self, q, data) -> None:
+        if q.qsize() >= settings.GEMINI_LIVE_AUDIO_QUEUE_MAX:
+            try:
+                q.get_nowait()
+                with self._lock:
+                    self._status.audio_dropped += 1
+            except asyncio.QueueEmpty:
+                pass
+        q.put_nowait(data)
+
+    # ---- 結果を返す(メインスレッドから) ----
+
+    def send_tool_result(self, call: ToolCall, accepted: bool, detail: str) -> bool:
+        """関数の結果を Gemini に返す(Gemini はそれを聞いて選手に伝える)。返せなかったら False。"""
+        session, loop = self._session, self._loop
+        if session is None or loop is None or call.connection != self._connection:
+            log.info("Gemini の接続が変わったので、%s の結果は返しません。", call.name)
+            return False
+        response = {"id": call.call_id, "name": call.name,
+                    "response": {"accepted": bool(accepted), "result": detail}}
+        try:
+            fut = asyncio.run_coroutine_threadsafe(session.send_tool_response(function_responses=[response]), loop)
+        except RuntimeError:
+            return False
+        fut.add_done_callback(self._log_send_error)
+        return True
+
+    def _log_send_error(self, fut) -> None:
+        if fut.cancelled():
+            return
+        e = fut.exception()
+        if e is not None:
+            log.warning("Gemini に関数の結果を返せませんでした: %s", self._describe(e))
+
+    # ---- 別スレッド(asyncio) ----
+
+    def _thread_main(self) -> None:
+        try:
+            asyncio.run(self._main())
+        except Exception as e:      # ここまで来るのは想定外。Whisper のスタート・ストップは使える
+            log.error("Gemini Live のスレッドが止まりました: %s", self._describe(e))
+            self._set(state=STATE_STOPPED, error=self._describe(e), connected_since=None)
+
+    def _wake_for_stop(self) -> None:
+        if self._stop_ev is not None:
+            self._stop_ev.set()
+        if self._drop_ev is not None:
+            self._drop_reason = "終了"
+            self._drop_ev.set()
+
+    async def _main(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._stop_ev = asyncio.Event()
+        failures = 0
+        while not self._stopping:
+            self._set(state=STATE_CONNECTING)
+            planned, reason = False, ""
+            try:
+                planned, reason = await self._run_connection()
+                failures = 0 if self._status_connections_changed else failures + 1
+            except Exception as e:
+                failures += 1
+                reason = self._describe(e)
+                if failures >= 2:
+                    self._handle = None     # 続きの番号が原因かもしれないので、次は新しく始める
+            if self._stopping:
+                break
+            self._set(state=STATE_WAITING, connected_since=None, error="" if planned else reason)
+            self._emit(DISCONNECTED, text=reason, planned=planned)
+            if planned:
+                log.info("Gemini Live:予定どおりの切断なので、すぐつなぎ直します。")
+                continue
+            delay = self._retry[min(max(failures - 1, 0), len(self._retry) - 1)]
+            log.warning("Gemini Live:切れました・つながりません(%s)。%.1f 秒後につなぎ直します。", reason, delay)
+            try:
+                await asyncio.wait_for(self._stop_ev.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _run_connection(self):
+        """1 回つないで、切れるまで送受信する。(予定どおりか, 理由) を返す。つながらなければ例外。"""
+        self._status_connections_changed = False
+        self._drop_ev = asyncio.Event()
+        self._drop_reason = ""
+        cm = self._connect(self.cfg, build_live_config(self._handle))
+        session = await asyncio.wait_for(cm.__aenter__(), self._connect_timeout)
+        try:
+            self._connection += 1
+            self._audio_q = asyncio.Queue()
+            self._session = session
+            self._status_connections_changed = True
+            self._turn_replied = False
+            now = self._clock()
+            with self._lock:
+                self._status.connections += 1
+            self._set(state=STATE_CONNECTED, connected_since=now, error="")
+            log.info("Gemini Live につながりました(モデル %s%s)。", self.cfg.live_model,
+                     "、続きから" if self._handle else "")
+            self._emit(CONNECTED)
+            tasks = {asyncio.ensure_future(self._send_loop(session)),
+                     asyncio.ensure_future(self._recv_loop(session)),
+                     asyncio.ensure_future(self._drop_ev.wait())}
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if self._drop_ev.is_set():
+                return False, self._drop_reason or "切断"
+            for t in done:
+                e = t.exception()
+                if isinstance(e, _PlannedEnd):
+                    return True, "接続の時間切れ(GoAway)"
+                if e is not None:
+                    return False, self._describe(e)
+            return False, "接続が終わりました"
+        finally:
+            self._session = None
+            self._audio_q = None
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+
+    async def _send_loop(self, session) -> None:
+        q = self._audio_q
+        while True:
+            chunks = [await q.get()]
+            while len(chunks) < settings.GEMINI_LIVE_SEND_MAX_PACKETS and not q.empty():
+                chunks.append(q.get_nowait())
+            await session.send_realtime_input(audio={"data": b"".join(chunks),
+                                                     "mime_type": f"audio/pcm;rate={settings.SAMPLE_RATE}"})
+            with self._lock:
+                self._status.audio_sent += len(chunks)
+
+    async def _recv_loop(self, session) -> None:
+        while True:
+            got = False
+            async for msg in session.receive():     # 1 回の返事ごとに終わるので、繰り返す
+                got = True
+                self._handle_message(msg)
+            if not got:
+                await asyncio.sleep(0.05)
+
+    def _handle_message(self, msg) -> None:
+        now = self._clock()
+        update = getattr(msg, "session_resumption_update", None)
+        if update is not None and getattr(update, "resumable", False) and getattr(update, "new_handle", None):
+            self._handle = update.new_handle
+        tool_call = getattr(msg, "tool_call", None)
+        if tool_call is not None:
+            for fc in (getattr(tool_call, "function_calls", None) or []):
+                call = ToolCall(call_id=getattr(fc, "id", "") or "", name=getattr(fc, "name", "") or "",
+                                kind=TOOL_KINDS.get(getattr(fc, "name", ""), ""), received_time=now,
+                                connection=self._connection)
+                log.info("Gemini Live:%s が呼ばれました。", call.name)
+                self._emit(TOOL, call=call)
+        sc = getattr(msg, "server_content", None)
+        if sc is not None:
+            heard = getattr(sc, "input_transcription", None)
+            if heard is not None and getattr(heard, "text", None):
+                self._emit(HEARD, text=heard.text)
+            said = getattr(sc, "output_transcription", None)
+            if said is not None and getattr(said, "text", None):
+                self._emit(REPLY, text=said.text)
+            turn = getattr(sc, "model_turn", None)
+            for part in (getattr(turn, "parts", None) or []):
+                blob = getattr(part, "inline_data", None)
+                data = getattr(blob, "data", None) if blob is not None else None
+                if data:
+                    if not self._turn_replied:
+                        self._turn_replied = True
+                        self._emit(REPLY)
+                    if self._on_audio_out is not None:
+                        self._on_audio_out(data, settings.GEMINI_OUTPUT_RATE)
+            if getattr(sc, "interrupted", False):
+                if self._on_interrupted is not None:
+                    self._on_interrupted()
+                self._emit(INTERRUPTED)
+            if getattr(sc, "turn_complete", False):
+                self._turn_replied = False
+                self._emit(TURN_DONE)
+        if getattr(msg, "go_away", None) is not None:
+            raise _PlannedEnd()
+
+    # ---- 共通 ----
+
+    def _emit(self, kind, text="", call=None, planned=False) -> None:
+        self._events.put(LiveEvent(kind=kind, time=self._clock(), text=text, call=call, planned=planned))
+
+    def _set(self, **kw) -> None:
+        with self._lock:
+            for k, v in kw.items():
+                setattr(self._status, k, v)
+
+    def _describe(self, e: BaseException) -> str:
+        kind = classify_error(e)
+        text = redact(f"{kind}({type(e).__name__}: {e})", self.cfg.api_key)
+        return text if len(text) <= 160 else text[:160] + "…"

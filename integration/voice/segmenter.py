@@ -87,6 +87,11 @@ class Segmenter:
     def active(self) -> bool:
         return self._active
 
+    @property
+    def last_loud_time(self) -> float:
+        """区切り中の発話で、最後に音があった音を受け取った時刻(monotonic。区切り中でなければ None)。"""
+        return self._last_loud_time if self._active else None
+
     def feed(self, samples: np.ndarray, recv_time: float, stick_ms: int = None):
         """音を入れる。区切れた発話(Utterance)のリストを返す。"""
         samples = np.asarray(samples, dtype=np.int16)

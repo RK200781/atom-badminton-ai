@@ -3,6 +3,7 @@
 
 キーの探し方:リポジトリ直下の .env の GEMINI_API_KEY → 無ければ環境変数 GEMINI_API_KEY。
 モデル:.env(または環境変数)の GEMINI_MODEL。空なら settings.GEMINI_DEFAULT_MODEL。
+Gemini Live のモデル:GEMINI_LIVE_MODEL。空なら settings.GEMINI_LIVE_DEFAULT_MODEL(使うのは voice/live.py)。
 
 **キーそのものは、画面・ログ・CSV・例外のメッセージに絶対に出さない。** 外に出すのは「キーあり/キーなし」だけ。
 例外の文にキーが混ざっていても、redact() で伏せ字にしてから出す。
@@ -21,6 +22,7 @@ log = logging.getLogger("voice.llm")
 
 KEY_NAME = "GEMINI_API_KEY"
 MODEL_NAME = "GEMINI_MODEL"
+LIVE_MODEL_NAME = "GEMINI_LIVE_MODEL"
 SOURCE_DOTENV = ".env"
 SOURCE_ENVIRON = "環境変数"
 
@@ -41,6 +43,7 @@ class GeminiConfig:
     api_key: str = field(default="", repr=False)   # repr() にも出さない
     model: str = settings.GEMINI_DEFAULT_MODEL
     source: str = ""                               # SOURCE_DOTENV / SOURCE_ENVIRON / ""(キーなし)
+    live_model: str = settings.GEMINI_LIVE_DEFAULT_MODEL   # Gemini Live のモデル(auto_main.py --voice)
 
     @property
     def has_key(self) -> bool:
@@ -77,7 +80,9 @@ def load_gemini_config(env_file: Path = None, environ=None) -> GeminiConfig:
         source = ""
     model = dotenv.get(MODEL_NAME, "").strip() or (environ.get(MODEL_NAME) or "").strip() \
         or settings.GEMINI_DEFAULT_MODEL
-    return GeminiConfig(api_key=key, model=model, source=source)
+    live_model = dotenv.get(LIVE_MODEL_NAME, "").strip() or (environ.get(LIVE_MODEL_NAME) or "").strip() \
+        or settings.GEMINI_LIVE_DEFAULT_MODEL
+    return GeminiConfig(api_key=key, model=model, source=source, live_model=live_model)
 
 
 def status_text(cfg: GeminiConfig) -> str:

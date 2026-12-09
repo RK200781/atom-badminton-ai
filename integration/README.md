@@ -361,8 +361,40 @@ git push
 - 引数:`--voice-model`(既定 `large-v3-turbo`)、`--voice-device`(`auto`/`cuda`/`cpu`)、`--voice-device-id`(既定 `RACKET2`)、
   `--voice-audio-port`(既定 5004)、`--voice-imu-port`(既定 5001)。
 - 画面の「音声:」の行に、受信の状態、Whisper の状態、最後に認識した文と判定、声で発射機にしたこと(受け付けなかったときは理由)が出る。
+- **会話は Gemini Live**(下の「Gemini Live と安全策」)。`--no-gemini-live` を付けると、今までどおり Whisper のスタート・ストップだけ。
 - **最初は、シャトルを入れずに・強さ 1(弱)で**、「ストップ」で本当に止まるか、「スタート」で誤って動き出さないかを確かめる
   (音声テスト版で、プレー中の誤反応の数を先に確かめておくとよい)。
+
+#### Gemini Live と安全策(2026-12-09 に決めた方針)
+
+| | Gemini Live につながっている | 回線が悪い(安全策) |
+|---|---|---|
+| 会話 | Gemini Live と話せる(PC のスピーカーから声で返事) | しない |
+| スタート | Gemini が判断して発射機に伝える(`start_launcher`)。Whisper の「スタート」は使わない(Gemini に任せる) | Whisper の「スタート」 |
+| ストップ | **Whisper が常に聞いている**(Gemini の `stop_launcher` でも止まる) | Whisper の「ストップ」 |
+
+- **切り替え**(`voice/link.py`。**秒数は仮の値**で、実測してから決める:GitHub issue #5):
+  - 接続が切れた・エラー → すぐ安全策。VOICEVOX で「接続が切れました。スタートとストップだけ使えます。」
+  - Whisper が文を聞き取ったのに、話し終わってから **10 秒**(`LINK_NO_REPLY_SEC`)Gemini から何も来ない
+    (聞き取りの文字起こしも返事も関数の呼び出しもない)→ 安全策にして、つなぎ直す
+  - 安全策のあと、**10 秒**(`LINK_RECOVER_STABLE_SEC`)つながり続けたら Gemini Live に戻す。VOICEVOX で「接続が戻りました。」
+  - Gemini 側が約 10 分ごとに接続を切る(GoAway)のは予定どおりなので、続きの番号ですぐつなぎ直す(切り替えない・知らせない)
+  - 起動してから 10 秒つながらなければ「ジェミニにつながりません。スタートとストップだけ使えます。」と 1 回知らせる
+- Gemini の指示でも、発射機がすることと受け付けない条件(カメラなし、声から 3 秒より遅い)は同じ。
+  受け付けなかった理由は Gemini に返すので、Gemini が声で伝える。
+- 返事の中で「スタート」「ストップ」と言わないよう Gemini に指示してある
+  (PC のスピーカーの声をラケットのマイクが拾って、Whisper が命令と取り違えないように)。
+- **声は Google(Gemini)に送られる**(つながっている間、StickS3 の音声をそのまま送り続ける)。送りたくないときは `--no-gemini-live`。
+- 準備:
+  - リポジトリ直下の `.env` に `GEMINI_API_KEY`(下の「Gemini の API キー」)。モデルは `GEMINI_LIVE_MODEL`(空なら `gemini-4-live`)
+  - **VOICEVOX**(アプリかエンジン)を PC で起動しておく(`http://127.0.0.1:50021`。話者は `VOICEVOX_SPEAKER`、既定 3)。
+    起動していなくても動く(知らせが鳴らないだけ。画面に赤字で出る)。知らせを止めるなら `--no-voicevox`
+  - PC のスピーカー(`sounddevice`。`requirements-voice.txt` に入っている)
+- 記録:`voice_logs/gemini_<セッション>.csv`(接続・切断・会話・関数・発射機の結果・切り替え・**返事までの秒数**。Git の管理外)。
+  issue #5 の秒数を決めるときは、この「返事まで_秒」を使う。
+- 画面の「会話:」の行に、Gemini Live か安全策か(と理由)、返事までの秒数、最後の会話、VOICEVOX・スピーカーの問題が出る。
+- 接続でエラーになるとき:画面とログの理由を見る。モデルが見つからない → `.env` の `GEMINI_LIVE_MODEL` を今のモデル名に。
+  言語の指定が原因なら `voice/settings.py` の `GEMINI_LIVE_LANGUAGE` を空に。
 
 ### 注意
 
@@ -387,6 +419,7 @@ python -m unittest discover -s integration/tests
 | `test_vision.py` | シャトルの距離・人の立ち位置の計算(元のスクリプトと同じ式か)、キャリブレーションの読み込み、CSV、カメラのスレッド(偽物の入力で)、実物の YOLO・MediaPipe(入っていれば) |
 | `test_voice.py` | 音声テスト版:コマンドの判定(表記ゆれ、スタートは厳しく・ストップは緩く、ストップ優先)、TCP の形式(分かれて届く・知らない種類を読み飛ばす)、UDP の形式(音声の見出し・長さ、IMU・ボタンの行)、連番(抜けを無音で埋める・大きな抜け・順番違い・重複・再起動)、時刻の一周、発話の区切り(合成した音で)、受信から判定までの通し(TCP と UDP、パケットを落とす・入れ替える、偽物の文字起こしで)、IMU とボタン、CSV・wav、Gemini のキー(.env・環境変数・キーなし・キーを出さないこと。通信は偽物) |
 | `test_voice_control.py` | 声で発射機を操作する部分:ストップで停止、スタートで止める前の強さに戻して自動狙い・自動発射オン、強さが未設定なら人を見つけたときに自動で決める(届く一番弱い強さ)、モーターの制御が止まっていたらスタートで再開(通信エラーの後のストップ → スタートも)、スタートを受け付けない条件(カメラなし・遅れすぎ)、偽物の発射機での通し、`--voice` の引数・画面、受信ポートが開けなくても止まらないこと |
+| `test_voice_live.py` | Gemini Live と安全策:切り替え(切断ですぐ・10 秒返事なし・10 秒安定で戻す・予定どおりの切断では切り替えない・一度もつながらない)、返事までの秒数、Gemini Live の接続(偽物の接続で:音声を送る・関数の呼び出しと結果・GoAway で続きからつなぎ直す・エラーでつなぎ直す・キーを出さない)、Whisper と Gemini の指示の振り分け(つながっている間はスタートを Gemini に任せ、ストップは常に Whisper)、VOICEVOX・スピーカー(偽物で。無くても止まらない)、`--voice` の引数・画面 |
 | `test_privacy.py` | 映像・画像・音声、`secrets.h`、`.env`(API キー)が Git に入らないこと |
 
 ## 実機での確認手順
@@ -519,7 +552,9 @@ StickS3(マイク・IMU・ボタン) --Wi-Fi・UDP--> PC(Windows)
 | `voice/transcriber.py` | faster-whisper による文字起こし(別スレッド)と、捨てる文の判定 |
 | `voice/commands.py` | 文 → スタート/ストップ/コマンドなし(文字列だけを扱う関数) |
 | `voice/pipeline.py` | 上をキューでつないだもの(`VoicePipeline`) |
-| `voice/llm.py` | Gemini の API キーの読み込みと、つながるかの確認(`--check-gemini`)。今は判定には使わない |
+| `voice/llm.py` | Gemini の API キーの読み込みと、つながるかの確認(`--check-gemini`) |
+| `voice/live.py`、`voice/link.py`、`voice/assistant.py` | Gemini Live との接続、Gemini Live と安全策の切り替え、それらと Whisper をまとめたもの(`auto_main.py --voice` で使う) |
+| `voice/tts.py`、`voice/player.py` | VOICEVOX の知らせ、PC のスピーカーで鳴らす |
 | `voice/records.py`、`voice/wav_io.py`、`voice/sender.py`、`voice/screen.py` | CSV・wav の記録、wav の読み書き、送信、日本語の画面(`main.py` の `Screen` のフォント部分をコピー) |
 | `sticks3/sticks3_voice/` | 別のファームウェア(TCP。`sticks3_voice.ino`、見本の `secrets.example.h`) |
 | `requirements-voice.txt` | 追加で必要なライブラリ(faster-whisper、google-genai、python-dotenv) |
@@ -610,9 +645,10 @@ pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
 
 モデルは初回だけ自動でダウンロードされる(`large-v3-turbo` は約 1.6GB。インターネットが必要なので、専用ネットワークにつなぐ前に一度起動しておく)。
 
-### Gemini の API キー(将来の組み込みの準備。今は判定に使わない)
+### Gemini の API キー(`auto_main.py --voice` の Gemini Live と、`--check-gemini`)
 
-次の段階で、Whisper の文字起こしを Gemini でコマンドに変換する予定。そのためのキーの受け渡しだけを用意してある。
+`auto_main.py --voice` の Gemini Live(上の「Gemini Live と安全策」)と、音声テスト版の `--check-gemini` がこのキーを使う。
+音声テスト版(`voice_test.py`)の判定は今もルールだけ(Gemini には送らない)。
 **キーをコードや設定ファイル(`settings.py` など)に直接書かない。** キーは画面・ログ・CSV に出さない(画面は「キーあり/キーなし」だけ)。
 
 - **`.env` に書く(おすすめ)**:リポジトリ直下の `.env.example` を同じ場所に `.env` という名前でコピーし、
@@ -718,7 +754,7 @@ Whisper が無音や雑音から作りがちな文(「ご視聴ありがとう�
 | `voice_<日時>_NNNN.wav` | `--save-audio` のときだけ。区切った発話ごとの音声 |
 | `imu_<日時>.csv` | `--save-imu` のときだけ。IMU を 1 行ずつ。列:PCの時刻、装置ID、連番、時刻_us、ax、ay、az、gx、gy、gz、加速度の大きさ、角速度の大きさ |
 
-CSV の列:時刻、文、判定、**一致した言葉**、**判定の方法**(今はすべて「ルール」)、**Geminiの出力**(将来用。今は空)、
+CSV の列:時刻、文、判定、**一致した言葉**、**判定の方法**(今はすべて「ルール」)、**Geminiの出力**(使っていない。今は空。Gemini Live の記録は `gemini_<セッション>.csv`)、
 遅れ_秒、無音待ち_秒、文字起こし_秒、発話の長さ_秒、音声の長さ_秒、音量の最大_dBFS、モデル、装置、捨てた理由、最長で区切り、
 音声ファイル、**抜けたパケット**(UDP のとき、その発話の区切り中に無音で埋めた数。TCP のときは空)、**正解**(空。あとで手で「スタート」「ストップ」「コマンドなし」を記入する)。
 
@@ -862,6 +898,10 @@ PC は今は音声以外の種類を読み飛ばす(画面に「音声以外を�
 - **UDP 版の受信は、実機ではまだ試していない**(開発した環境では、127.0.0.1 で合成した音・IMU を送って確かめただけ)。
   特に、実機の音声パケットが 1 秒に約 50 個届くか、抜け・順番違いがどのくらいあるか、IMU が約 100 個/秒届くか。
 - `--check-gemini` は、実際の Gemini にはまだつないでいない(テストでは偽物に差し替えている)。
+- **Gemini Live(`auto_main.py --voice`)は、本物にはまだつないでいない**(2026-12-09 時点。テストは偽物の接続だけ。
+  設定が google-genai 3.7.0 の型に合うことだけは確かめた)。特に、モデル名 `gemini-4-live` と言語 `ja-JP` が通るか、
+  返事までの秒数(切り替えの 10 秒を決める。GitHub issue #5)、PC のスピーカーの声をラケットのマイクが拾わないか。
+- VOICEVOX の知らせと、PC のスピーカーで鳴らす部分も、実物ではまだ試していない。
 - `sticks3_voice.ino`(TCP 版)は**コンパイルも実機での動作も、まだ確かめていない**(今の実機には別のファームウェアが入っている)。
 - ~~Windows で GPU(CUDA)を使えるか~~ → 2026-12-03 に確認済み。`venv_win`(torch 2.6.0+cu124)の `torch\lib` の DLL だけで、
   `large-v3-turbo` が CUDA(float16)で動いた(追加のインストールは不要)。

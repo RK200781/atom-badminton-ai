@@ -7,7 +7,7 @@
     python auto_main.py --mock              偽物のモーターと Arduino +カメラ
     python auto_main.py --camera-file X.mp4 カメラの代わりに動画ファイルを使う
     python auto_main.py --no-record         録画しない
-    python auto_main.py --voice             StickS3 のマイクの声(「スタート」「ストップ」)でも操作する
+    python auto_main.py --voice             StickS3 のマイクの声でも操作する(Gemini Live と会話。安全策は Whisper)
 
 手動版(main.py)のキー操作はすべてそのまま使える。追加のキー:
     M        自動狙い オン/オフ(人に向けて yaw・pitch を合わせる)
@@ -21,7 +21,9 @@ W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。ス�
 このプログラムを起動した**ターミナル**に文章を打って Enter(例:「1m足りない」「右に30cm」)。
 人の入力が自動判定より優先される。「help」で入力の例が出る。
 
---voice のとき(voice_control.py):「ストップ」= スペースと同じ停止、「スタート」= 止める前の強さで自動狙い・自動発射をオン。
+--voice のとき(voice_control.py、voice/assistant.py):「ストップ」= スペースと同じ停止、「スタート」= 止める前の強さで
+自動狙い・自動発射をオン。基本は Gemini Live と会話し、スタートは Gemini に任せる。ストップは Whisper が常に聞いている。
+回線が悪いときは Whisper でスタート・ストップだけ使え、VOICEVOX で「接続が切れました」「接続が戻りました」と知らせる。
 StickS3 のボタンは操作に使わない(表示とログだけ)。認識結果は voice_logs/voice_<セッション>.csv。記録は shots/shots_<セッション>.csv(Git で共有する)、録画は shots/session_<セッション>.mp4。
 """
 
@@ -96,7 +98,8 @@ class AutoScreen(manual.Screen):
 
     def _footer_lines(self):
         voice = [] if self.voice_lines is None else [
-            ("音声:「スタート」= 止める前の強さで自動狙い・自動発射オン  「ストップ」= 停止(スペースと同じ)", GRAY)]
+            ("音声:「スタート」= 止める前の強さで自動狙い・自動発射オン  「ストップ」= 停止(スペースと同じ。いつでも Whisper が聞く)",
+             GRAY)]
         return voice + [
             ("M:自動狙い オン/オフ  F:自動発射 オン/オフ  H:弾道 低い/高い  (W/A/S/D で自動狙いは切れる)", GRAY),
             ("結果: 受け手が取りに行けば自動判定  Z:足りない X:ちょうど C:超えた(見送ったとき)", GRAY),
@@ -149,8 +152,28 @@ class AutoScreen(manual.Screen):
         return lines
 
 
-def voice_screen_lines(vs, control: VoiceControl, last_result):
-    """音声の受信・Whisper・最後の判定と、発射機にしたこと。"""
+def assistant_screen_lines(st):
+    """Gemini Live と安全策のどちらで動いているか、最後の会話、VOICEVOX・スピーカーの問題。"""
+    if st is None:
+        return []
+    if st.live is None:
+        return [(f"会話: {st.mode_label}  ― {st.reason}", GRAY)]
+    online = st.mode == "gemini"
+    lat = "" if st.last_reply_latency is None else f"、返事まで {st.last_reply_latency:.1f} 秒"
+    lines = [(f"会話: {st.mode_label}(Gemini {st.live.state}{lat})" + ("" if online else f"  ― {st.reason}"),
+              GREEN if online else YELLOW)]
+    if st.last_heard or st.last_reply:
+        lines.append((f"  聞き取り「{st.last_heard[-30:]}」→ 返事「{st.last_reply[-40:]}」", GRAY))
+    if st.last_note:
+        lines.append((f"  {st.last_note}", GRAY))
+    for err in (st.tts_error, st.player_error):
+        if err:
+            lines.append((f"  {err}", RED))
+    return lines
+
+
+def voice_screen_lines(vs, control: VoiceControl, last_result, assistant_status=None):
+    """音声の受信・Whisper・最後の判定と、発射機にしたこと(--voice のとき)。"""
     rs, ws = vs.receiver, vs.whisper
     if rs.receiving:
         problems = rs.filled_packets + rs.big_gaps + rs.restarts
@@ -162,6 +185,7 @@ def voice_screen_lines(vs, control: VoiceControl, last_result):
     lines = [(f"音声: {recv}  Whisper {ws.state}({ws.device}){speak}", color)]
     if ws.error:
         lines.append((f"  {ws.error}", RED))
+    lines.extend(assistant_screen_lines(assistant_status))
     if last_result is not None:
         r = last_result
         label = f"捨てた({r.dropped_reason.split('(')[0]})" if r.dropped else r.command.label
@@ -170,35 +194,63 @@ def voice_screen_lines(vs, control: VoiceControl, last_result):
         a = control.history[-1]
         stamp = datetime.datetime.fromtimestamp(a.wall_time).strftime("%H:%M:%S")
         what = "スタート" if a.kind == "start" else "ストップ"
+        by = "Gemini の" if a.source == "Gemini" else ""
         if a.accepted:
-            lines.append((f"  {stamp} 音声で{what}: {a.detail}", GREEN if a.kind == "start" else RED))
+            lines.append((f"  {stamp} {by}音声で{what}: {a.detail}", GREEN if a.kind == "start" else RED))
         else:
-            lines.append((f"  {stamp} 音声で{what}: 受け付けませんでした({a.detail})", YELLOW))
+            lines.append((f"  {stamp} {by}音声で{what}: 受け付けませんでした({a.detail})", YELLOW))
     return lines
 
 
 def start_voice(args, session):
-    """--voice のとき、音声の受信と Whisper を始める。使えなければ None(発射機はキーで操作できる)。"""
+    """--voice のとき、音声の受信・Whisper・Gemini Live を始める。
+
+    (VoiceAssistant, 認識結果の記録, Gemini の記録) を返す。受信できなければ (None, None, None)(発射機はキーで操作できる)。
+    Gemini Live・VOICEVOX・スピーカーが使えなくても止めない(Whisper のスタート・ストップは使える)。
+    """
     try:
         from voice import settings as voice_settings
+        from voice.assistant import VoiceAssistant
         from voice.pipeline import VoicePipeline
-        from voice.records import ResultLog
+        from voice.records import EventLog, ResultLog
         from voice.transcriber import WhisperEngine
     except Exception as e:
         log.error("音声の部品を読み込めませんでした: %s(requirements-voice.txt を入れる。音声なしで続けます)", e)
-        return None, None
+        return None, None, None
+    live = player = announcer = event_log = None
+    if not args.no_gemini_live:
+        from voice.live import GeminiLive
+        from voice.llm import load_gemini_config
+        from voice.player import AudioPlayer
+        cfg = load_gemini_config()
+        if cfg.has_key:
+            player = AudioPlayer()
+            live = GeminiLive(cfg, on_audio_out=player.play_pcm16, on_interrupted=player.clear)
+            if not args.no_voicevox:
+                from voice.tts import Announcer, Voicevox
+                announcer = Announcer(Voicevox(), player)
+            event_log = EventLog(voice_settings.LOG_DIR, session)
+        else:
+            log.warning("Gemini の API キーがないので、Gemini Live は使いません(Whisper のスタート・ストップだけ)。"
+                        "使うにはリポジトリ直下の .env に GEMINI_API_KEY を書く。")
     engine = WhisperEngine(model_name=args.voice_model or voice_settings.WHISPER_MODEL, device=args.voice_device)
     pipeline = VoicePipeline(engine=engine, device_id=args.voice_device_id, audio_port=args.voice_audio_port,
-                             imu_port=args.voice_imu_port)
+                             imu_port=args.voice_imu_port, audio_listener=live.feed_audio if live else None)
+    assistant = VoiceAssistant(pipeline, live=live, announcer=announcer, player=player, event_log=event_log)
     try:
-        pipeline.start()
+        assistant.start()
     except OSError as e:
         log.error("音声の受信ポート(UDP %d・%d)を開けませんでした: %s(ノートブックや voice_test.py が使っていないか確認。"
                   "音声なしで続けます)", args.voice_audio_port, args.voice_imu_port, e)
-        return None, None
+        assistant.stop()
+        if event_log is not None:
+            event_log.close()
+        return None, None, None
     result_log = ResultLog(voice_settings.LOG_DIR, session)
     log.info("音声で操作できます(Whisper %s を準備中。認識結果: %s)。", engine.model_name, result_log.path)
-    return pipeline, result_log
+    if live is not None:
+        log.info("Gemini Live(%s)に接続します。声は Google に送られます。記録: %s", live.cfg.live_model, event_log.path)
+    return assistant, result_log, event_log
 
 
 def draw_auto_overlay(frame, a: AutoStatus):
@@ -274,6 +326,9 @@ def parse_args(argv=None):
     parser.add_argument("--voice-device-id", default="RACKET2", help="--voice で受け付ける StickS3 の装置ID")
     parser.add_argument("--voice-audio-port", type=int, default=5004, help="--voice の音声の UDP ポート")
     parser.add_argument("--voice-imu-port", type=int, default=5001, help="--voice の IMU・ボタンの UDP ポート")
+    parser.add_argument("--no-gemini-live", action="store_true",
+                        help="--voice で Gemini Live を使わない(Whisper のスタート・ストップだけ。声を外に送らない)")
+    parser.add_argument("--no-voicevox", action="store_true", help="--voice で接続の知らせを VOICEVOX で言わない")
     parser.add_argument("--shots-dir", type=Path, default=config.SHOTS_DIR,
                         help=f"発射の記録と録画のフォルダ(学習はここの shots_*.csv すべてから)。既定: {config.SHOTS_DIR}")
     args = parser.parse_args(argv)
@@ -293,7 +348,7 @@ def main(argv=None) -> int:
     launcher = manual.build_launcher(args)
     controller = AutoController(launcher, shot_log, video=video)
     console = ConsoleInput()
-    voice = voice_log = None
+    voice = voice_log = gemini_log = None
     voice_control = VoiceControl(launcher, controller)
     last_voice_result = None
 
@@ -313,7 +368,7 @@ def main(argv=None) -> int:
             camera_worker.start()
             manual.open_camera_window()
         if args.voice:
-            voice, voice_log = start_voice(args, session)
+            voice, voice_log, gemini_log = start_voice(args, session)
         console.start()
         print(HELP_TEXT, flush=True)
         screen = AutoScreen()
@@ -327,15 +382,19 @@ def main(argv=None) -> int:
                 controller.handle_line(line)
             if voice is not None:
                 voice_control.observe(launcher.status())
-                for result in voice.results():
-                    voice_log.write(result)
-                    last_voice_result = result
-                    voice_control.handle(result, camera_ok=camera_worker is not None)
-                for _ in voice.imu_samples():
+                for item in voice.poll():
+                    if item.whisper is not None:
+                        voice_log.write(item.whisper)
+                        last_voice_result = item.whisper
+                    if item.command is not None:
+                        action = voice_control.handle(item.command, camera_ok=camera_worker is not None)
+                        voice.report(item.command, action)
+                for _ in voice.pipeline.imu_samples():
                     pass    # IMU は今は使わない
-                for _ in voice.button_commands():
+                for _ in voice.pipeline.button_commands():
                     pass    # ボタンは操作に使わない方針(受信のログにだけ出る)
-                screen.voice_lines = voice_screen_lines(voice.status(), voice_control, last_voice_result)
+                screen.voice_lines = voice_screen_lines(voice.pipeline.status(), voice_control, last_voice_result,
+                                                        voice.status())
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
             if camera_worker is not None:
                 frame = camera_worker.latest_frame()
@@ -363,9 +422,11 @@ def main(argv=None) -> int:
         if voice is not None:
             try:
                 voice.stop()
-                for result in voice.results():
+                for result in voice.pipeline.results():
                     voice_log.write(result)
                 voice_log.close()
+                if gemini_log is not None:
+                    gemini_log.close()
             except Exception as e:
                 log.error("音声の終了処理でエラー: %s", e)
         controller.disable("終了するため")

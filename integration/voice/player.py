@@ -1,0 +1,104 @@
+# -*- coding: utf-8 -*-
+"""PC のスピーカーで鳴らす(Gemini の返事の声と、VOICEVOX の知らせ)。sounddevice を使う。
+
+    player = AudioPlayer(); player.start()
+    player.play_pcm16(data_bytes, 24000)    # Gemini の返事(届いた分から続けて鳴らす)
+    player.play(samples_int16, rate)        # VOICEVOX
+    player.clear()                          # 鳴らしている途中の声をやめる(Gemini が話を止めたとき)
+    player.stop()
+
+スピーカーが使えなくても例外にしない(error に理由を入れ、音は捨てる。発射機の操作はそのまま)。
+"""
+
+import collections
+import logging
+import threading
+
+import numpy as np
+
+from . import settings
+
+log = logging.getLogger("voice.player")
+
+
+def resample(samples: np.ndarray, rate: int, target: int) -> np.ndarray:
+    samples = np.asarray(samples, np.int16)
+    if rate == target or samples.size == 0:
+        return samples
+    n_out = max(1, int(round(samples.size * target / rate)))
+    out = np.interp(np.linspace(0, samples.size - 1, n_out), np.arange(samples.size), samples.astype(np.float64))
+    return np.clip(np.round(out), -32768, 32767).astype(np.int16)
+
+
+def _default_stream(rate, device, callback):
+    import sounddevice as sd
+    return sd.OutputStream(samplerate=rate, channels=1, dtype="int16", device=device, callback=callback)
+
+
+class AudioPlayer:
+    def __init__(self, rate: int = settings.PLAYBACK_RATE, device=settings.PLAYBACK_DEVICE, stream_factory=None):
+        self.rate = rate
+        self.device = device
+        self._factory = stream_factory or _default_stream
+        self._lock = threading.Lock()
+        self._chunks = collections.deque()
+        self._offset = 0            # 先頭の塊の、どこまで鳴らしたか
+        self._stream = None
+        self.error = ""
+
+    def start(self) -> bool:
+        try:
+            self._stream = self._factory(self.rate, self.device, self._callback)
+            self._stream.start()
+            return True
+        except Exception as e:
+            self._stream = None
+            self.error = f"スピーカーを使えません({type(e).__name__}: {e})"
+            log.error("%s。声の返事・知らせは鳴りません(sounddevice を入れる、スピーカーをつなぐ)。", self.error)
+            return False
+
+    def stop(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        self.clear()
+
+    def play(self, samples, rate: int) -> None:
+        data = resample(np.asarray(samples, np.int16), rate, self.rate)
+        if data.size == 0:
+            return
+        with self._lock:
+            self._chunks.append(data)
+
+    def play_pcm16(self, data: bytes, rate: int) -> None:
+        self.play(np.frombuffer(data, "<i2"), rate)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chunks.clear()
+            self._offset = 0
+
+    @property
+    def playing(self) -> bool:
+        with self._lock:
+            return bool(self._chunks)
+
+    def _callback(self, outdata, frames, time_info, status) -> None:
+        out = outdata.reshape(-1)
+        filled = 0
+        with self._lock:
+            while filled < frames and self._chunks:
+                head = self._chunks[0]
+                n = min(frames - filled, head.size - self._offset)
+                out[filled:filled + n] = head[self._offset:self._offset + n]
+                filled += n
+                self._offset += n
+                if self._offset >= head.size:
+                    self._chunks.popleft()
+                    self._offset = 0
+        if filled < frames:
+            out[filled:] = 0

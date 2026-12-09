@@ -298,12 +298,13 @@ class AutoMainVoiceTest(unittest.TestCase):
         busy = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         busy.bind(("0.0.0.0", 0))
         self.addCleanup(busy.close)
-        args = auto_main.parse_args(["--voice", "--voice-device", "cpu",
+        args = auto_main.parse_args(["--voice", "--voice-device", "cpu", "--no-gemini-live",
                                      "--voice-audio-port", str(busy.getsockname()[1]), "--voice-imu-port", "0"])
         with self.assertLogs("launcher.auto_main", level="ERROR"):
-            pipeline, log_ = auto_main.start_voice(args, "test")
-        self.assertIsNone(pipeline)     # 開けなくても例外にしない(発射機はキーで操作できる)
+            assistant, log_, gemini_log = auto_main.start_voice(args, "test")
+        self.assertIsNone(assistant)    # 開けなくても例外にしない(発射機はキーで操作できる)
         self.assertIsNone(log_)
+        self.assertIsNone(gemini_log)
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,3 +117,34 @@ class ImuLog:
     def close(self) -> None:
         if not self._file.closed:
             self._file.close()
+
+
+EVENT_COLUMNS = ["時刻", "種類", "内容", "返事まで_秒", "モード"]
+
+
+class EventLog:
+    """Gemini Live と切り替えの記録(voice_logs/gemini_<セッション>.csv。Git の管理外)。
+
+    種類:接続・切断・会話(聞き取った文と返事)・関数(start_launcher など)・発射機(受け付けたか)・
+    切り替え(Gemini Live ⇔ 安全策)・返事まで(話し終わりから返事が届き始めるまでの秒。GitHub issue #5 の実測用)。
+    """
+
+    def __init__(self, directory: Path, session: str):
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.dir / f"gemini_{session}.csv"
+        self._file = open(self.path, "w", newline="", encoding="utf-8-sig")
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(EVENT_COLUMNS)
+        self._file.flush()
+
+    def write(self, kind: str, text: str, latency: float = None, mode: str = "") -> None:
+        if self._file.closed:
+            return
+        self._writer.writerow([datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], kind, text,
+                               "" if latency is None else f"{latency:.3f}", mode])
+        self._file.flush()
+
+    def close(self) -> None:
+        if not self._file.closed:
+            self._file.close()
