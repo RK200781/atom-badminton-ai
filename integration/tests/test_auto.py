@@ -521,6 +521,27 @@ class AutoControllerTest(unittest.TestCase):
             self.step(person_xz=(50.0 + i * 5, 375.0))
         self.assertEqual(self.launcher.fires, 0)
 
+    def test_noisy_depth_holds_aim_and_still_fires(self):
+        # 止まっている人でも、カメラが低いので奥行きは ±50cm ほど揺れる(2026-12-09 の実機)。
+        # 揺れのたびに狙い直さず(発射機が上下に振れない)、自動発射もできること
+        self.ctl.toggle_aim()
+        self.ctl.toggle_fire()
+        self.step(n=20)
+        n = len(self.launcher.aims)
+        for i in range(60):
+            self.step(person_xz=(50.0 + (i % 3) * 5, 375.0 + (50.0 if i % 2 else -50.0)))
+        self.assertEqual(len(self.launcher.aims), n)
+        self.assertEqual(self.launcher.fires, 1)
+
+    def test_person_walking_away_reaims(self):
+        self.ctl.toggle_aim()
+        self.step(n=20)
+        first = self.launcher.aims[-1]
+        st = self.step(person_xz=(50.0, 600.0), n=20)
+        self.assertNotEqual(self.launcher.aims[-1], first)
+        self.assertAlmostEqual(st.person[1], 600.0)
+        self.assertIn(REASON_PERSON_MOVING, st.auto_fire_reasons)   # 狙い直した直後は撃たない
+
     def test_fire_aborts_when_launcher_refuses(self):
         self.launcher.fire_reasons = ["シャトルを検知していません"]
         self.assertIsNone(self.ctl.fire("key"))

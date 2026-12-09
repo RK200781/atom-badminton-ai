@@ -14,7 +14,6 @@ main ループ(auto_main.py)から UI の周期ごとに tick() を呼ぶ。モ�
 import collections
 import datetime
 import logging
-import math
 import statistics
 import time
 from dataclasses import dataclass, field
@@ -85,6 +84,8 @@ class AutoController:
         self._last_fire = None
         self._solution: Optional[AimSolution] = None
         self._smoothed = None
+        self._aim_point = None          # 狙っている立ち位置 (X, Z)。ならした位置が大きく動くまで変えない
+        self._aim_since = None          # _aim_point を決めた時刻
         self._pending: List[_PendingCatch] = []
         self.model.learn(self.shot_log.all())
         log.info("学習した値: %s", self.model.describe())
@@ -129,7 +130,7 @@ class AutoController:
 
     def _pick_speed(self, status) -> None:
         """人の立ち位置から強さを決めて設定する(1 回だけ)。"""
-        speed, why = self.model.choose_speed(*self._smoothed, self.arc)
+        speed, why = self.model.choose_speed(*self._aim_point, self.arc)
         self.speed_pending = False
         self.launcher.set_speed(speed)
         log.info("強さを自動で %d(%s)にしました:%s。", speed, config.SPEED_LABELS[speed], why)
@@ -154,13 +155,29 @@ class AutoController:
         else:
             self._smoothed = (statistics.median(x for x, _ in recent), statistics.median(z for _, z in recent))
 
+    def _update_aim_point(self, now: float) -> None:
+        """狙う立ち位置を決める。ならした位置が、狙っている位置から一定以上離れたときだけ変える。
+
+        カメラが低い(床から 20cm)ので、奥行き Z は止まっていても 0.6 秒の中央値で ±50cm ほど揺れる
+        (2026-12-09 の記録)。届く距離の限界近くでは 50cm で pitch が約 20° 変わるので、揺れのたびに
+        狙い直すと発射機が上下に振れ続けて定まらない。そこで、揺れの範囲では狙いを固定する。
+        奥行きの揺れは遠いほど大きいので、Z の許す幅は距離に比例して広げる。
+        """
+        if self._smoothed is None:
+            self._aim_point = self._aim_since = None
+            return
+        if self._aim_point is not None:
+            x, z = self._smoothed
+            hx, hz = self._aim_point
+            z_tol = max(config.AIM_HOLD_Z_CM, config.AIM_HOLD_Z_FRACTION * abs(hz))
+            if abs(x - hx) <= config.AIM_HOLD_X_CM and abs(z - hz) <= z_tol:
+                return
+        self._aim_point = self._smoothed
+        self._aim_since = now
+
     def _person_stable(self, now: float) -> bool:
-        window = [(t, x, z) for t, x, z in self._history if now - t <= config.AUTO_FIRE_STABLE_SEC]
-        # 窓の大部分をカバーするだけの記録があること(見つけた直後は「止まっている」と言えない)
-        if not window or now - window[0][0] < config.AUTO_FIRE_STABLE_SEC * 0.8:
-            return False
-        xs, zs = [w[1] for w in window], [w[2] for w in window]
-        return math.hypot(max(xs) - min(xs), max(zs) - min(zs)) <= config.AUTO_FIRE_STABLE_CM
+        """狙う立ち位置が AUTO_FIRE_STABLE_SEC の間 変わっていなければ「止まっている」。"""
+        return self._aim_since is not None and now - self._aim_since >= config.AUTO_FIRE_STABLE_SEC
 
     @staticmethod
     def _settled(motors) -> bool:
@@ -173,13 +190,14 @@ class AutoController:
         """person: カメラの最新の立ち位置(PersonObservation。古い・無いときは None)。"""
         now = self._clock()
         self._update_person(person, now)
+        self._update_aim_point(now)
         self._judge_pending(now)
         status = self.launcher.status()
-        if self.speed_pending and self._smoothed is not None and status.motors.running:
+        if self.speed_pending and self._aim_point is not None and status.motors.running:
             self._pick_speed(status)
             status = self.launcher.status()
         speed = status.feeder.speed
-        self._solution = self.model.solve(*self._smoothed, speed, self.arc) if self._smoothed else None
+        self._solution = self.model.solve(*self._aim_point, speed, self.arc) if self._aim_point else None
 
         sol = self._solution
         if self.aim_enabled and sol is not None and status.motors.running:
@@ -201,7 +219,7 @@ class AutoController:
             reasons.append(REASON_AIM_OFF)
         if not status.motors.running:
             reasons.append(REASON_MOTORS_STOPPED)
-        if self._smoothed is None:
+        if self._aim_point is None:
             reasons.append(REASON_PERSON_LOST)
         elif not self._person_stable(now):
             reasons.append(REASON_PERSON_MOVING)
@@ -224,7 +242,7 @@ class AutoController:
             aim_enabled=self.aim_enabled,
             fire_enabled=self.fire_enabled,
             arc=self.arc,
-            person=self._smoothed,
+            person=self._aim_point,
             person_age_sec=None if self._last_seen is None else now - self._last_seen,
             solution=self._solution,
             settled=bool(settled),
@@ -264,14 +282,14 @@ class AutoController:
             video=self.video.name if frame is not None else "", video_frame=frame,
         )
         sol = self._solution
-        if self._smoothed is not None and sol is not None:
-            shot.person_X_cm, shot.person_Z_cm = self._smoothed
+        if self._aim_point is not None and sol is not None:
+            shot.person_X_cm, shot.person_Z_cm = self._aim_point
             shot.person_method = self._last_method
             shot.person_distance_cm = sol.person_distance_cm
             shot.person_yaw_deg = sol.person_yaw_deg
         self.shot_log.add(shot)
-        if config.AUTO_LABEL_ENABLED and self._smoothed is not None:
-            self._pending.append(_PendingCatch(shot, self._last_fire, self._smoothed))
+        if config.AUTO_LABEL_ENABLED and self._aim_point is not None:
+            self._pending.append(_PendingCatch(shot, self._last_fire, self._aim_point))
         where = (f"人まで {shot.person_distance_cm / 100:.2f}m" if shot.person_distance_cm is not None
                  else "人なし")
         pred = (f"予想 {shot.predicted_distance_cm / 100:.2f}m" if shot.predicted_distance_cm is not None
