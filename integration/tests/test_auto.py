@@ -337,12 +337,23 @@ class AimingTest(unittest.TestCase):
         yaw, _ = person_from_muzzle(100.0, 75.0)   # 右にいる → yaw はプラス(プラスが右)
         self.assertAlmostEqual(yaw, 45.0)
 
-    def test_solve_hits_distance(self):
+    def test_drive_is_fixed_angle(self):
         m = AimModel()
-        sol = m.solve(0.0, 375.0, 2)
+        for z in (375.0, 500.0, 650.0):                 # 距離が変わっても角度は同じ
+            sol = m.solve(30.0, z, config.DRIVE_SPEED)
+            self.assertEqual(sol.warnings, [])
+            self.assertEqual(sol.pitch_deg, config.DRIVE_PITCH_DEG)
+        self.assertTrue(any("近すぎ" in w for w in m.solve(0.0, 300.0, config.DRIVE_SPEED).warnings))
+        self.assertTrue(any("届きません" in w for w in m.solve(0.0, 800.0, config.DRIVE_SPEED).warnings))
+        self.assertTrue(m.solve(0.0, 500.0, 3).warnings)    # ドライブの強さと違う
+        self.assertEqual(m.choose_speed(0.0, 900.0)[0], config.DRIVE_SPEED)
+
+    def test_solve_high_arc_hits_distance(self):
+        m = AimModel()
+        sol = m.solve(0.0, 425.0, 2, ballistics.ARC_HIGH)
         self.assertEqual(sol.warnings, [])
         self.assertLess(sol.pitch_deg, 0)   # 上向き = マイナス
-        self.assertAlmostEqual(sol.predicted_distance_cm, 400.0, delta=3.0)
+        self.assertAlmostEqual(sol.predicted_distance_cm, 450.0, delta=3.0)
 
     def test_solve_high_arc(self):
         m = AimModel()
@@ -479,7 +490,7 @@ class AutoControllerTest(unittest.TestCase):
         yaw, pitch = self.launcher.aims[-1]
         self.assertAlmostEqual(yaw, math.degrees(math.atan2(50.0, 400.0)), delta=0.01)
         # 強さも自動で選ばれ、その強さでの pitch に合わせる
-        self.assertEqual(self.launcher.speeds, [self.ctl.model.choose_speed(50.0, 375.0)[0]])
+        self.assertEqual(self.launcher.speed, self.ctl.model.choose_speed(50.0, 375.0)[0])
         self.assertAlmostEqual(pitch, self.ctl.model.solve(50.0, 375.0, self.launcher.speed).pitch_deg, delta=0.01)
         self.assertTrue(st.settled)
         # 同じ位置なら送り直さない(不感帯)
@@ -551,12 +562,13 @@ class AutoControllerTest(unittest.TestCase):
         self.assertIn(REASON_PERSON_MOVING, st.auto_fire_reasons)   # 狙い直した直後は撃たない
 
     def test_auto_speed_follows_person_and_stops_with_roller(self):
+        self.ctl.toggle_arc()                                # 高い弾道(ドライブは強さ固定)
         self.ctl.toggle_aim()
         self.step(person_xz=(0.0, 250.0), n=20)
         near = self.launcher.speed
         self.step(person_xz=(0.0, 700.0), n=20)            # 遠くへ動いた → 狙い直して強さも選び直す
         self.assertGreater(self.launcher.speed, near)
-        self.assertEqual(self.launcher.speed, self.ctl.model.choose_speed(0.0, 700.0)[0])
+        self.assertEqual(self.launcher.speed, self.ctl.model.choose_speed(0.0, 700.0, ballistics.ARC_HIGH)[0])
         n = len(self.launcher.speeds)
         self.step(person_xz=(0.0, 720.0), n=20)            # 揺れの範囲 → 選び直さない
         self.assertEqual(len(self.launcher.speeds), n)

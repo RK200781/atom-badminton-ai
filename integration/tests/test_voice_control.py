@@ -244,34 +244,41 @@ class RealLauncherTest(unittest.TestCase):
             self.assertTrue(controller.aim_enabled and controller.fire_enabled)
 
 
+HIGH = "high"   # 強さを選ぶのは高い弾道のとき(ドライブは強さ固定)
+
+
 class ChooseSpeedTest(unittest.TestCase):
     def test_farther_needs_stronger_and_keeps_margin(self):
         import ballistics
         from aiming import AimModel
         m = AimModel()
-        picks = [m.choose_speed(0.0, z)[0] for z in (300.0, 600.0, 900.0, 1200.0, 3000.0)]
+        picks = [m.choose_speed(0.0, z, HIGH)[0] for z in (300.0, 600.0, 900.0, 1200.0, 3000.0)]
         self.assertEqual(picks, sorted(picks))          # 遠いほど強く(弱くはならない)
-        self.assertEqual(m.choose_speed(0.0, 100000.0)[0], 3)   # どれでも届かない → 一番強い
+        self.assertEqual(m.choose_speed(0.0, 100000.0, HIGH)[0], 3)   # どれでも届かない → 一番強い
         for z in (250.0, 300.0, 400.0, 600.0):
-            speed, why = m.choose_speed(0.0, z)
+            speed, why = m.choose_speed(0.0, z, HIGH)
             if "余裕を持って" not in why:
                 continue
-            sol = m.solve(0.0, z, speed)
+            sol = m.solve(0.0, z, speed, HIGH)
             self.assertLessEqual(sol.target_distance_cm,
                                  config.AUTO_SPEED_MAX_REACH * ballistics.max_range_cm(sol.launch_speed_ms) + 1e-6)
             for weaker in (s for s in (1, 2, 3) if s < speed):     # それより弱い強さでは余裕がない
-                ws = m.solve(0.0, z, weaker)
+                ws = m.solve(0.0, z, weaker, HIGH)
                 self.assertTrue(any("届きません" in w for w in ws.warnings)
                                 or ws.target_distance_cm > config.AUTO_SPEED_MAX_REACH
                                 * ballistics.max_range_cm(ws.launch_speed_ms))
 
     def test_prefers_learned_speed_and_keeps_current(self):
         import ballistics
+        from unittest import mock
         from aiming import AimModel
         m = AimModel()
+        # 高い弾道は届く範囲が最大の飛距離の約 9 割以上にしかないので、順位の決め方を確かめるために「余裕」を広げる
+        self.enterContext(mock.patch.object(config, "AUTO_SPEED_MAX_REACH", 0.97))
+        m.state.speeds_ms = {1: 9.0, 2: 9.2, 3: 11.5}   # 強さ1と2の届く範囲が重なるようにする
 
         def has_margin(z, speed):
-            sol = m.solve(0.0, z, speed)
+            sol = m.solve(0.0, z, speed, HIGH)
             return not sol.warnings and sol.target_distance_cm <= config.AUTO_SPEED_MAX_REACH * ballistics.max_range_cm(
                 sol.launch_speed_ms) and abs(sol.predicted_distance_cm - sol.target_distance_cm) \
                 <= config.AUTO_SPEED_TOLERANCE_CM
@@ -279,10 +286,10 @@ class ChooseSpeedTest(unittest.TestCase):
         # 2つの強さが両方とも余裕を持って届く立ち位置
         z, weak, strong = next((z, a, a + 1) for z in range(150, 800, 5) for a in (1, 2)
                                if has_margin(z, a) and has_margin(z, a + 1))
-        self.assertEqual(m.choose_speed(0.0, z)[0], weak)                    # 学習が無ければ、余裕のある一番弱い強さ
-        self.assertEqual(m.choose_speed(0.0, z, current=strong)[0], strong)  # 今の強さも同じ順位ならそのまま
+        self.assertEqual(m.choose_speed(0.0, z, HIGH)[0], weak)                    # 学習が無ければ、余裕のある一番弱い強さ
+        self.assertEqual(m.choose_speed(0.0, z, HIGH, current=strong)[0], strong)  # 今の強さも同じ順位ならそのまま
         m.state.speed_counts[strong] = config.AUTO_SPEED_MIN_SHOTS
-        speed, why = m.choose_speed(0.0, z)
+        speed, why = m.choose_speed(0.0, z, HIGH)
         self.assertEqual(speed, strong)                                      # 学習済みの強さを優先
         self.assertIn("学習済み", why)
 

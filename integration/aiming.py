@@ -6,7 +6,8 @@
 発射口はカメラの真後ろ LAUNCHER_MUZZLE_BEHIND_CAMERA_CM、左右のずれ無し、正面は同じ向き。
 
     yaw   = atan2(X, Z + 後ろのずれ) + 学習した yaw のずれ          (yaw はプラスが右)
-    pitch = −(飛距離が「発射口から人まで」になる上向きの角度)        (pitch はマイナスが上)
+    pitch = −(飛距離が「発射口から人まで」になる上向きの角度)        (pitch はマイナスが上。高い弾道のとき)
+    ドライブ(低い弾道)のときは pitch = DRIVE_PITCH_DEG に固定(受け手がその場で取る球。距離で変えない)
 
 学習(shots/ のすべての shots_*.csv から、起動時と結果が付くたびに計算し直す):
   - 発射の速さ:強さごとに、結果に一番合う速さを探す(ballistics.fit_speed_mixed)。結果は発射ごとに
@@ -150,6 +151,8 @@ class AimModel:
         if v0 is None:
             return AimSolution(yaw, None, person_yaw, person_dist, target, None, None,
                                warnings + ["強さが 0 なので pitch は決められません(yaw だけ合わせます)"])
+        if arc == ballistics.ARC_LOW:
+            return self._solve_drive(yaw, person_yaw, person_dist, target, speed, v0, warnings)
         elevation, result = ballistics.elevation_for_distance(target, v0, arc)
         if result == ballistics.SOLVE_TOO_FAR:
             warnings.append(f"強さ {speed} では届きません(最大 約{ballistics.max_range_cm(v0) / 100:.1f}m)。強くしてください")
@@ -164,6 +167,8 @@ class AimModel:
                      current: Optional[int] = None):
         """人の立ち位置に向けて撃つ強さ(1〜3)を、学習した発射の速さから選ぶ → (強さ, 説明)。
 
+        ドライブ(arc="low")は DRIVE_SPEED に固定。以下は高い弾道のとき。
+
         強さごとの速さは、これまでの発射の結果から学習した値(self.state)を使う。選ぶ順:
           1. 届く距離の AUTO_SPEED_MAX_REACH 以内で、学習した件数が AUTO_SPEED_MIN_SHOTS 以上 → 一番弱いもの
              (届く限界の近くは、速さの見積もりが少し違うだけで届かなくなり、立ち位置の揺れで pitch も
@@ -173,6 +178,8 @@ class AimModel:
           4. どれでも届かなければ一番強いもの、どれでも近すぎれば一番弱いもの
         current(今の強さ)が、選んだのと同じ順位に入っていれば、ローラーの回転を変えないように今の強さのままにする。
         """
+        if arc == ballistics.ARC_LOW:
+            return config.DRIVE_SPEED, f"ドライブの強さ(角度 {config.DRIVE_PITCH_DEG:+.1f}° と一緒に固定)"
         speeds = sorted(s for s in self.state.speeds_ms if s in (1, 2, 3))
         if not speeds:
             return current, "強さの値がありません"
@@ -214,6 +221,17 @@ class AimModel:
         if len(too_far) == len(speeds):
             return speeds[-1], "どの強さでも届かないので、一番強い強さ"
         return speeds[0], "ちょうど合う強さがないので、一番弱い強さ"
+
+    @staticmethod
+    def _solve_drive(yaw, person_yaw, person_dist, target, speed, v0, warnings) -> AimSolution:
+        """ドライブ:pitch は DRIVE_PITCH_DEG に固定(距離で変えない)。受け手がその場で取れる距離かだけ確かめる。"""
+        if person_dist < config.DRIVE_MIN_DISTANCE_CM:
+            warnings.append(f"ドライブには近すぎます({config.DRIVE_MIN_DISTANCE_CM / 100:.1f}m 以上離れてください)")
+        elif person_dist > config.DRIVE_MAX_DISTANCE_CM:
+            warnings.append(f"ドライブでは届きません({config.DRIVE_MAX_DISTANCE_CM / 100:.1f}m より近づいてください)")
+        if speed != config.DRIVE_SPEED:
+            warnings.append(f"ドライブの強さは {config.DRIVE_SPEED} です(今は {speed})")
+        return AimSolution(yaw, config.DRIVE_PITCH_DEG, person_yaw, person_dist, target, None, v0, warnings)
 
     def predicted_distance(self, pitch_deg: float, speed: int) -> Optional[float]:
         v0 = self.state.speeds_ms.get(speed)

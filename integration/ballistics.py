@@ -97,7 +97,7 @@ SOLVE_TOO_NEAR = "too_near"  # 一番低い角度でも飛びすぎる → そ�
 
 ARC_LOW = "low"     # 低い弾道(ドライブのような球)
 ARC_HIGH = "high"   # 高い弾道(ロブ・クリアのような球)
-ARC_LABELS = {ARC_LOW: "低い弾道(ドライブ)", ARC_HIGH: "高い弾道(ロブ)"}
+ARC_LABELS = {ARC_LOW: "ドライブ(角度・強さ固定)", ARC_HIGH: "高い弾道(ロブ)"}
 
 
 def elevation_for_distance(distance_cm: float, speed_ms: float, arc: str = ARC_LOW) -> Tuple[float, str]:
