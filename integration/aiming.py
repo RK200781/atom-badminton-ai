@@ -19,7 +19,7 @@ import logging
 import math
 import statistics
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import ballistics
 import config
@@ -34,6 +34,61 @@ def person_from_muzzle(X_cm: float, Z_cm: float):
     """人の立ち位置 → (発射口から見た方向 yaw [deg], 発射口からの水平距離 [cm])。"""
     forward = Z_cm + config.LAUNCHER_MUZZLE_BEHIND_CAMERA_CM
     return math.degrees(math.atan2(X_cm, forward)), math.hypot(X_cm, forward)
+
+
+def fit_speed_for(shots: List[Shot], speed: int) -> Optional[Tuple[float, int]]:
+    """強さ speed の発射の速さを、結果のある新しい LEARN_RECENT 件から求める → (速さ [m/s], 使った件数)。
+
+    使える結果が無ければ None。AimModel.learn と、学習の効果の確認(learning_report.py)で使う。
+    """
+    labeled = [s for s in shots if s.speed == speed and s.label_source() is not None][-LEARN_RECENT:]
+    numeric, ordinal = [], []
+    for s in labeled:
+        source = s.label_source()
+        if source == "manual":
+            if s.actual_distance_cm() > 0:
+                numeric.append((s.elevation_deg, s.actual_distance_cm(), config.MANUAL_LABEL_HEIGHT_CM))
+        elif source == "key":
+            ordinal.append((s.elevation_deg, s.person_distance_cm, s.quick_label))
+        else:
+            numeric.append((s.elevation_deg, s.auto_catch_from_muzzle()[1], config.CATCH_HEIGHT_CM))
+    if not numeric and not ordinal:
+        return None
+    v = ballistics.fit_speed_mixed(numeric, ordinal, config.INITIAL_LAUNCH_SPEED_MS[speed])
+    lo, hi = config.LAUNCH_SPEED_FIT_RANGE_MS
+    if v <= lo + 0.05 or v >= hi - 0.05:
+        log.warning("強さ %d の発射の速さが、探す範囲の端(%.1f m/s)になりました。入力した結果を確かめてください。",
+                    speed, v)
+    return v, len(numeric) + len(ordinal)
+
+
+def fill_unlearned_speeds(fitted: Dict[int, Tuple[float, int]]) -> Tuple[Dict[int, float], Dict[int, int]]:
+    """強さごとの学習結果 {強さ: (速さ, 件数)} → (すべての強さの速さ, 件数)。
+
+    記録が無い強さは、初期値に「記録がある強さで、初期値から何倍になったか」の中央値を掛ける。
+    """
+    speeds = dict(config.INITIAL_LAUNCH_SPEED_MS)
+    counts = {s: 0 for s in speeds}
+    for speed, (v, n) in fitted.items():
+        speeds[speed], counts[speed] = v, n
+    ratios = [v / config.INITIAL_LAUNCH_SPEED_MS[s] for s, (v, _) in fitted.items()]
+    if ratios:
+        r = statistics.median(ratios)
+        for speed in speeds:
+            if counts[speed] == 0:
+                speeds[speed] = config.INITIAL_LAUNCH_SPEED_MS[speed] * r
+    return speeds, counts
+
+
+def learn_yaw_bias(shots: List[Shot]) -> Tuple[float, int]:
+    """yaw のずれ(「発射機が向いていた方向」−「実際に落ちた方向」の、新しい LEARN_RECENT 件の平均)と件数。"""
+    biases = []
+    for s in shots:
+        direction = s.actual_direction_deg()
+        if direction is not None:
+            biases.append(s.yaw_deg - direction)
+    biases = biases[-LEARN_RECENT:]
+    return (statistics.fmean(biases) if biases else 0.0), len(biases)
 
 
 @dataclass
@@ -64,44 +119,14 @@ class AimModel:
     # ---- 学習 ------------------------------------------------------------------
 
     def learn(self, shots: List[Shot]) -> ModelState:
-        speeds = dict(config.INITIAL_LAUNCH_SPEED_MS)
-        counts = {s: 0 for s in speeds}
-        ratios = []
-        for speed in speeds:
-            labeled = [s for s in shots if s.speed == speed and s.label_source() is not None][-LEARN_RECENT:]
-            numeric, ordinal = [], []
-            for s in labeled:
-                source = s.label_source()
-                if source == "manual":
-                    if s.actual_distance_cm() > 0:
-                        numeric.append((s.elevation_deg, s.actual_distance_cm(), config.MANUAL_LABEL_HEIGHT_CM))
-                elif source == "key":
-                    ordinal.append((s.elevation_deg, s.person_distance_cm, s.quick_label))
-                else:
-                    numeric.append((s.elevation_deg, s.auto_catch_from_muzzle()[1], config.CATCH_HEIGHT_CM))
-            if not numeric and not ordinal:
-                continue
-            v = ballistics.fit_speed_mixed(numeric, ordinal, config.INITIAL_LAUNCH_SPEED_MS[speed])
-            lo, hi = config.LAUNCH_SPEED_FIT_RANGE_MS
-            if v <= lo + 0.05 or v >= hi - 0.05:
-                log.warning("強さ %d の発射の速さが、探す範囲の端(%.1f m/s)になりました。入力した結果を確かめてください。",
-                            speed, v)
-            speeds[speed], counts[speed] = v, len(numeric) + len(ordinal)
-            ratios.append(v / config.INITIAL_LAUNCH_SPEED_MS[speed])
-        if ratios:
-            r = statistics.median(ratios)
-            for speed in speeds:
-                if counts[speed] == 0:
-                    speeds[speed] = config.INITIAL_LAUNCH_SPEED_MS[speed] * r
-
-        biases = []
-        for s in shots:
-            direction = s.actual_direction_deg()
-            if direction is not None:
-                biases.append(s.yaw_deg - direction)
-        biases = biases[-LEARN_RECENT:]
-        yaw_bias = statistics.fmean(biases) if biases else 0.0
-        self.state = ModelState(speeds, counts, yaw_bias, len(biases))
+        fitted = {}
+        for speed in config.INITIAL_LAUNCH_SPEED_MS:
+            result = fit_speed_for(shots, speed)
+            if result is not None:
+                fitted[speed] = result
+        speeds, counts = fill_unlearned_speeds(fitted)
+        yaw_bias, yaw_count = learn_yaw_bias(shots)
+        self.state = ModelState(speeds, counts, yaw_bias, yaw_count)
         return self.state
 
     def describe(self) -> str:
