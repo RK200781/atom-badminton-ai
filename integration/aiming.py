@@ -27,7 +27,7 @@ from shots import Shot
 
 log = logging.getLogger("launcher.aiming")
 
-LEARN_RECENT = 30   # 学習に使う、新しい方からの件数(発射機の状態が変わっていくことがあるため)
+LEARN_RECENT = config.LEARN_RECENT_SHOTS   # 学習に使う、新しい方からの件数(config で変える)
 
 
 def person_from_muzzle(X_cm: float, Z_cm: float):
