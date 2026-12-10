@@ -448,6 +448,45 @@ def _has(module):
 
 
 @unittest.skipUnless(_has("ultralytics") and config.YOLO_MODEL_PATH.exists(), "ultralytics か YOLO のモデルが無い")
+class ShuttleDetectorLoaderTest(unittest.TestCase):
+    def test_loads_in_background_and_warms_up(self):
+        import threading
+        from vision import ShuttleDetectorLoader
+        release = threading.Event()
+        calls = []
+
+        class Slow:
+            def __init__(self):
+                release.wait(5)
+
+            def detect(self, frame):
+                calls.append(frame.shape)
+                return np.zeros((0, 4)), np.zeros((0,))
+
+        loader = ShuttleDetectorLoader(factory=Slow, width=64, height=48)
+        self.assertFalse(loader.is_ready())          # 作っている間も呼んだ側は待たない
+        release.set()
+        loader.wait_loaded()
+        boxes, confs = loader.detect(np.zeros((48, 64, 3), dtype=np.uint8))
+        self.assertTrue(loader.is_ready())
+        self.assertEqual(calls[0], (48, 64, 3))       # 先に空の画像で1回推論している
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(confs), 0)
+
+    def test_load_error_is_reported_as_camera_error(self):
+        from camera import CameraError
+        from vision import ShuttleDetectorLoader
+
+        def broken():
+            raise ImportError("ultralytics が無い")
+
+        loader = ShuttleDetectorLoader(factory=broken)
+        with self.assertRaises(CameraError):
+            loader.wait_loaded()
+        with self.assertRaises(CameraError):
+            loader.detect(np.zeros((4, 4, 3), dtype=np.uint8))
+
+
 class RealShuttleDetectorTest(unittest.TestCase):
     def test_detect_on_dataset_image(self):
         import cv2

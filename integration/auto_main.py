@@ -288,6 +288,7 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     recent = manual.setup_logging()
+    manual.start_yolo_preload()   # YOLO の準備は遅いので、最初に別のスレッドで始める
     log.info("自動版を起動します(%s)。", "MOCK" if args.mock else f"実機 CAN={args.can_channel} Arduino={args.serial_port}")
 
     # 複数の PC で同じ秒に起動しても重ならないよう、日時に乱数 4 桁を付ける

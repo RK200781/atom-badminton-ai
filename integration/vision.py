@@ -11,6 +11,8 @@
 import logging
 import math
 import tempfile
+import threading
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,6 +109,78 @@ class ShuttleDetector:
         if result.boxes is None or len(result.boxes) == 0:
             return np.zeros((0, 4)), np.zeros((0,))
         return result.boxes.xyxy.cpu().numpy(), result.boxes.conf.cpu().numpy()
+
+
+class ShuttleDetectorLoader:
+    """ShuttleDetector を別のスレッドで準備する(起動を速くするため)。
+
+    YOLO の準備は遅い(2026-12-09 の実機:torch などの読み込み 30 秒〜2 分、最初の推論 35〜99 秒)。
+    その間に MediaPipe・カメラ・Arduino・CAN の準備を進められるよう、起動の最初に始めておく。
+      1. 読み込み(ultralytics / torch の import、モデル、GPU へ):Python の処理が多く、モーターの制御と
+         重なると制御が遅れるおそれがあるので、build_camera() で wait_loaded() し、発射機を動かす前に終える。
+      2. 空の画像で1回推論(GPU の準備):モーターの制御と重なっても問題なかった(12/4・12/9 の実機で、
+         最初の推論の間に角度が途切れたことは無い)ので、発射機の準備と並べて続ける。
+    detect() は 2 が終わるまで待つ。
+    """
+
+    def __init__(self, factory=None, width: int = config.CAMERA_WIDTH, height: int = config.CAMERA_HEIGHT):
+        self._factory = factory or ShuttleDetector
+        self._size = (height, width)
+        self._loaded = threading.Event()
+        self._ready = threading.Event()
+        self._detector = None
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(target=self._run, name="yolo-loader", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        start = time.monotonic()
+        try:
+            detector = self._factory()
+            self._detector = detector
+            log.info("YOLO を読み込みました(%.1f 秒)。続けて、空の画像で最初の推論をして GPU を準備します。",
+                     time.monotonic() - start)
+        except BaseException as e:   # CameraError、ImportError など。wait_loaded() / detect() で知らせる
+            self._error = e
+            self._loaded.set()
+            self._ready.set()
+            return
+        self._loaded.set()
+        try:
+            t = time.monotonic()
+            detector.detect(np.zeros((*self._size, 3), dtype=np.uint8))
+            log.info("YOLO の準備ができました(最初の推論 %.1f 秒、読み込みから合わせて %.1f 秒)。",
+                     time.monotonic() - t, time.monotonic() - start)
+        except Exception as e:   # 空の画像での推論の失敗は、本物の映像でもう一度試す
+            log.warning("YOLO の空の画像での推論に失敗しました: %s(カメラの映像で続けます)", e)
+        self._ready.set()
+
+    def wait_loaded(self) -> None:
+        """読み込み(1)が終わるまで待つ。失敗していれば、その例外(CameraError など)を投げる。"""
+        self._loaded.wait()
+        if self._error is not None:
+            if isinstance(self._error, CameraError):
+                raise self._error
+            raise CameraError(f"YOLO を準備できませんでした: {type(self._error).__name__}: {self._error}") from self._error
+
+    def is_ready(self) -> bool:
+        return self._ready.is_set()
+
+    def detect(self, frame):
+        self._ready.wait()
+        self.wait_loaded()
+        return self._detector.detect(frame)
+
+
+_preloaded_shuttle: Optional[ShuttleDetectorLoader] = None
+
+
+def preload_shuttle_detector() -> ShuttleDetectorLoader:
+    """起動の最初に呼ぶ:YOLO の準備を別のスレッドで始める(2回目からは同じものを返す)。"""
+    global _preloaded_shuttle
+    if _preloaded_shuttle is None:
+        _preloaded_shuttle = ShuttleDetectorLoader()
+    return _preloaded_shuttle
 
 
 def draw_shuttle(frame, boxes, confs, best: Optional[ShuttleObservation], best_box=None) -> None:

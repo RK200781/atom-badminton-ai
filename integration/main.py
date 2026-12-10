@@ -351,6 +351,15 @@ def open_camera_window() -> None:
     cv2.moveWindow(config.CAMERA_WINDOW_NAME, *config.CAMERA_WINDOW_POSITION)
 
 
+def start_yolo_preload() -> None:
+    """YOLO の準備(数十秒〜数分かかる)を、起動の最初に別のスレッドで始める。失敗は build_camera() で知らせる。"""
+    try:
+        from vision import preload_shuttle_detector
+        preload_shuttle_detector()
+    except Exception as e:   # vision を読み込めないなど。build_camera() で同じエラーになって知らせる
+        log.debug("YOLO の先読みを始められませんでした: %s", e)
+
+
 def build_camera(args, on_raw_frame=None):
     """カメラの処理を準備する。起動できなければ CameraError。
 
@@ -358,16 +367,19 @@ def build_camera(args, on_raw_frame=None):
     """
     import camera as cam
     from camera_worker import CameraWorker, make_recorders
-    from vision import PoseDetector, ShuttleDetector
+    from vision import PoseDetector, preload_shuttle_detector
 
     intrinsics = cam.load_calibration()
-    shuttle_detector = ShuttleDetector()
+    # YOLO は別のスレッドで準備する(起動の最初に始めていればその続き)。その間に MediaPipe とカメラを準備する
+    shuttle_detector = preload_shuttle_detector()
     pose_detector = PoseDetector()
     try:
         if args.camera_file is not None:
             cap, width, height = cam.open_video_file(args.camera_file)
         else:
             cap, width, height = cam.open_camera(cam.resolve_camera_index())
+        # YOLO の読み込みは、発射機を動かす前に終える(最初の推論は、発射機の準備と並べて続ける)
+        shuttle_detector.wait_loaded()
     except Exception:
         pose_detector.close()
         raise
@@ -381,6 +393,8 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     recent = setup_logging()
     log.info("起動します(%s)。", "MOCK" if args.mock else f"実機 CAN={args.can_channel} Arduino={args.serial_port}")
+    if not args.no_camera:
+        start_yolo_preload()
 
     launcher = build_launcher(args)
     camera_worker = None

@@ -200,7 +200,9 @@ class CameraWorker:
         """
         first = self._first_frame()
         if first:
-            log.info("カメラから最初の映像を受け取りました(%.1f 秒)。", self._enter_stage("シャトル検出(YOLO)の初回の処理中"))
+            waiting = getattr(self._shuttle_detector, "is_ready", lambda: True)()
+            log.info("カメラから最初の映像を受け取りました(%.1f 秒)。", self._enter_stage(
+                "シャトル検出(YOLO)の初回の処理中" if waiting else "YOLO の準備(GPU)が終わるのを待っています"))
         if self._start_mono is None:
             self._start_mono = t_mono
         self._frame_index += 1
