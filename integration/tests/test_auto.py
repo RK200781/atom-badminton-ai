@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import numpy as np  # noqa: E402
 import ballistics  # noqa: E402
 import config  # noqa: E402
 from aiming import AimModel, person_from_muzzle  # noqa: E402
@@ -72,6 +73,23 @@ class BallisticsTest(unittest.TestCase):
     def test_elevation_out_of_range(self):
         self.assertEqual(ballistics.elevation_for_distance(5000.0, 9.0)[1], ballistics.SOLVE_TOO_FAR)
         self.assertEqual(ballistics.elevation_for_distance(10.0, 9.0)[1], ballistics.SOLVE_TOO_NEAR)
+
+    def test_fast_ranges_match_simulation(self):
+        els = np.arange(-35.0, 55.0, 0.7)
+        for v in (3.1, 9.37, 17.42, 33.3):
+            diff = np.abs(ballistics.fast_ranges_cm(els, v) - ballistics.ranges_cm(els, v))
+            self.assertLess(float(np.nanmax(diff)), 0.5)
+        self.assertTrue(np.isnan(ballistics.fast_ranges_cm([70.0], 9.0)[0]))   # 表の範囲外
+
+    def test_relearn_is_fast_after_prepare(self):
+        # 学習は撃つ瞬間に走る。長くかかるとモーターの制御が止まって発射機が頭を振る(2026-12-09 の実機)
+        import time
+        ballistics.prepare_fit_tables([config.CATCH_HEIGHT_CM, config.MANUAL_LABEL_HEIGHT_CM])
+        numeric = [(float(e), float(ballistics.range_cm(e, 12.0)), 0.0) for e in (-3.0, 0.0, 4.0, 10.0)] * 10
+        t = time.perf_counter()
+        v = ballistics.fit_speed_mixed(numeric, [], 9.0)
+        self.assertLess(time.perf_counter() - t, 0.05)
+        self.assertAlmostEqual(v, 12.0, delta=0.1)
 
     def test_fit_speed_recovers_true_speed(self):
         true_v = 10.5

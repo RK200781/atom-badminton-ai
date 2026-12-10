@@ -88,6 +88,10 @@ class AutoController:
         self._aim_since = None          # _aim_point を決めた時刻
         self._speed_for = None          # 強さを選んだときの _aim_since(狙う立ち位置が変わったら選び直す)
         self._pending: List[_PendingCatch] = []
+        # 学習の計算に使う表を先に作っておく(学習のたびに作ると、その間モーターの制御が止まって発射機が頭を振る)
+        made = ballistics.prepare_fit_tables([config.CATCH_HEIGHT_CM, config.MANUAL_LABEL_HEIGHT_CM])
+        if made:
+            log.info("学習の計算に使う表を作りました(%d 個)。", made)
         self.model.learn(self.shot_log.all())
         log.info("学習した値: %s", self.model.describe())
 

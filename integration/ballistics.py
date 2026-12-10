@@ -80,6 +80,10 @@ def range_cm(elevation_deg: float, speed_ms: float) -> float:
 def _table(speed_ms: float, h0_cm: float, target_height_cm: float, vt: float,
            min_deg: float, max_deg: float) -> Tuple[np.ndarray, np.ndarray]:
     angles = np.arange(min_deg, max_deg + 1e-9, ANGLE_STEP_DEG)
+    lo, hi = config.LAUNCH_SPEED_FIT_RANGE_MS
+    if FIT_MIN_ELEVATION_DEG <= min_deg and max_deg <= FIT_MAX_ELEVATION_DEG and lo <= speed_ms <= hi:
+        # 学習の表から補間する(学習で速さが変わるたびにシミュレーションすると、その間モーターの制御が止まる)
+        return angles, fast_ranges_cm(angles, speed_ms, target_height_cm, h0_cm, vt)
     return angles, ranges_cm(angles, speed_ms, h0_cm, target_height_cm, vt)
 
 
@@ -88,6 +92,82 @@ def range_table(speed_ms: float) -> Tuple[np.ndarray, np.ndarray]:
     return _table(round(float(speed_ms), 4), muzzle_height_cm(), float(config.AIM_TARGET_HEIGHT_CM),
                   float(config.SHUTTLE_TERMINAL_VELOCITY_MS),
                   float(config.AIM_ELEVATION_MIN_DEG), float(config.AIM_ELEVATION_MAX_DEG))
+
+
+# ---- 学習(速さの当てはめ)用の表 --------------------------------------------------
+# 当てはめでは、いろいろな速さで飛距離を何十回も計算する。毎回シミュレーションすると 1 回の学習に 0.4〜1.4 秒かかり、
+# その間モーターの制御が止まって発射機が頭を振った(2026-12-09 の実機。撃つ瞬間に前の発射の学習が走る)。
+# そこで速さを FIT_SPEED_STEP_MS 刻みにした表(角度 FIT_ANGLE_STEP_DEG 刻み)を作って覚えておき、
+# 表の間は角度・速さとも直線で補間する(0.2 m/s 刻みでも、そのまま計算した値との差は 0.02cm 以下)。
+# 全部の表は起動時に prepare_fit_tables() でまとめて作る(数秒。モーターの制御を始める前)。
+FIT_SPEED_STEP_MS = 0.25
+FIT_ANGLE_STEP_DEG = 0.25
+FIT_MIN_ELEVATION_DEG = -40.0   # pitch の可動範囲(下向き 30°〜上向き 50°)より少し広く
+FIT_MAX_ELEVATION_DEG = 60.0
+
+
+_FIT_ANGLES = np.arange(FIT_MIN_ELEVATION_DEG, FIT_MAX_ELEVATION_DEG + 1e-9, FIT_ANGLE_STEP_DEG)
+_fit_tables = {}   # (速さの番号, 発射口の高さ, 狙う高さ, 終端速度) → 角度ごとの飛距離
+
+
+def _fit_table(speed_index: int, h0_cm: float, target_height_cm: float, vt: float) -> np.ndarray:
+    key = (speed_index, h0_cm, target_height_cm, vt)
+    tab = _fit_tables.get(key)
+    if tab is None:
+        tab = ranges_cm(_FIT_ANGLES, speed_index * FIT_SPEED_STEP_MS, h0_cm, target_height_cm, vt)
+        _fit_tables[key] = tab
+    return tab
+
+
+def prepare_fit_tables(target_heights_cm: Sequence[float] = ()) -> int:
+    """学習の範囲(LAUNCH_SPEED_FIT_RANGE_MS)の表をまとめて作る → 新しく作った表の数。
+
+    学習の途中で表を作ると、そのぶん止まる(1つ 約 25ms)ので、起動時に全部作っておく。
+    """
+    h0 = muzzle_height_cm()
+    vt = float(config.SHUTTLE_TERMINAL_VELOCITY_MS)
+    lo, hi = config.LAUNCH_SPEED_FIT_RANGE_MS
+    first, last = int(math.floor(lo / FIT_SPEED_STEP_MS)), int(math.ceil(hi / FIT_SPEED_STEP_MS)) + 1
+    heights = {float(config.AIM_TARGET_HEIGHT_CM)} | {float(h) for h in target_heights_cm}
+    made = 0
+    for h in sorted(heights):
+        missing = [i for i in range(first, last + 1) if (i, h0, h, vt) not in _fit_tables]
+        if not missing:
+            continue
+        # 全部の速さ×角度を1回のシミュレーションでまとめて計算する
+        speeds = np.repeat(np.asarray(missing, dtype=float) * FIT_SPEED_STEP_MS, len(_FIT_ANGLES))
+        angles = np.tile(_FIT_ANGLES, len(missing))
+        ranges = ranges_cm(angles, speeds, h0, h, vt).reshape(len(missing), len(_FIT_ANGLES))
+        for i, row in zip(missing, ranges):
+            _fit_tables[(i, h0, h, vt)] = row
+        made += len(missing)
+    return made
+
+
+def fast_ranges_cm(elevations_deg: Sequence[float], speed_ms: float,
+                   target_height_cm: Optional[float] = None, h0_cm: Optional[float] = None,
+                   vt: Optional[float] = None) -> np.ndarray:
+    """ranges_cm() の速い版(速さ1つ、表から補間)。表の角度の範囲外、届かない組は nan。"""
+    h0 = float(muzzle_height_cm() if h0_cm is None else h0_cm)
+    target = float(config.AIM_TARGET_HEIGHT_CM if target_height_cm is None else target_height_cm)
+    vt = float(config.SHUTTLE_TERMINAL_VELOCITY_MS if vt is None else vt)
+    s = float(speed_ms) / FIT_SPEED_STEP_MS
+    i0 = int(math.floor(s))
+    ws = s - i0
+    el = np.asarray(elevations_deg, dtype=float)
+    pos = (el - FIT_MIN_ELEVATION_DEG) / FIT_ANGLE_STEP_DEG
+    j = np.floor(pos).astype(int)
+    inside = (j >= 0) & (j < int(round((FIT_MAX_ELEVATION_DEG - FIT_MIN_ELEVATION_DEG) / FIT_ANGLE_STEP_DEG)))
+    j = np.clip(j, 0, None)
+    wa = pos - j
+    out = np.zeros(el.shape)
+    for idx, w in ((i0, 1.0 - ws), (i0 + 1, ws)):
+        if w == 0.0:
+            continue
+        tab = _fit_table(idx, h0, target, vt)
+        jj = np.clip(j, 0, len(tab) - 2)
+        out = out + w * (tab[jj] * (1.0 - wa) + tab[jj + 1] * wa)
+    return np.where(inside, out, np.nan)
 
 
 SOLVE_OK = "ok"
@@ -155,7 +235,7 @@ def fit_speed(elevations_deg: Sequence[float], distances_cm: Sequence[float],
     d = np.asarray(distances_cm, dtype=float)
 
     def cost(v):
-        r = ranges_cm(el, v)
+        r = fast_ranges_cm(el, v)
         r = np.where(np.isnan(r), 0.0, r)
         return float(np.sum((r - d) ** 2))
 
@@ -203,11 +283,11 @@ def fit_speed_mixed(numeric, ordinal, prior_ms: float, bounds=None, iterations: 
     def cost(v):
         total = w * (v - prior_ms) ** 2
         for h, (el, d) in groups.items():
-            r = ranges_cm(el, v, target_height_cm=h)
+            r = fast_ranges_cm(el, v, target_height_cm=h)
             r = np.where(np.isnan(r), 0.0, r)
             total += float(np.sum((r - d) ** 2))
         if len(o_el):
-            r = ranges_cm(o_el, v)
+            r = fast_ranges_cm(o_el, v)
             r = np.where(np.isnan(r), 0.0, r)
             for ri, target, kind in zip(r, o_target, o_kind):
                 if kind == "short":
