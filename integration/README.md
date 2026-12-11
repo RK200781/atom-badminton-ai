@@ -214,7 +214,7 @@ Q キー、ウィンドウを閉じる、Ctrl+C、予期しないエラーのど
 python integration\auto_main.py                  # 実機+カメラ
 python integration\auto_main.py --mock --camera-file X.mp4   # 実機なし・動画で確認
 python integration\auto_main.py --no-record      # 録画しない
-python integration\auto_main.py --voice          # StickS3 のマイクの声でも操作する(下の「音声で操作」)
+python integration\auto_main.py --no-voice       # 音声を使わない(既定では StickS3 のマイクの声でも操作する。下の「音声で操作」)
 ```
 
 ### キー(手動版のキーはすべてそのまま使える)
@@ -351,7 +351,10 @@ git push
 - 学習データは、**この発射機とこのカメラの置き方**に対するもの。発射機やカメラの置き方を変えたら、
   古い記録を別のフォルダに移して(または `--shots-dir` で別のフォルダを指定して)学習し直す。
 
-### 音声で操作(`--voice`、`voice_control.py`)
+### 音声で操作(既定でオン、`--no-voice` で切る。`voice_control.py`)
+
+自動版は、起動すると音声の受信と Whisper も始める(2026-12-11 から既定。前は `--voice` を付けたときだけ)。
+音声の部品が無い・受信ポートが開けないときは、エラーを出して音声なしで続ける。
 
 ラケットの StickS3 のマイクで「スタート」「ストップ」と言って、発射機を操作する。受信・文字起こし・判定は
 「音声テスト版」と同じ部品(`voice/`)を使う。準備(`requirements-voice.txt`、ファイアウォールで UDP 5001・5004 を許可)も同じ。

@@ -7,7 +7,7 @@
     python auto_main.py --mock              偽物のモーターと Arduino +カメラ
     python auto_main.py --camera-file X.mp4 カメラの代わりに動画ファイルを使う
     python auto_main.py --no-record         録画しない
-    python auto_main.py --voice             StickS3 のマイクの声(「スタート」「ストップ」)でも操作する
+    python auto_main.py --no-voice          音声を使わない(既定では StickS3 のマイクの声「スタート」「ストップ」でも操作する)
     python auto_main.py --speed-learn       速度学習版:ドライブの角度のまま強さ 1〜3 を順に撃って、
                                             強さと発射の速さの対応表を集め直す(speed_learn.py)
 
@@ -25,7 +25,7 @@ W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。ス�
 このプログラムを起動した**ターミナル**に文章を打って Enter(例:「1m足りない」「右に30cm」)。
 人の入力が自動判定より優先される。「help」で入力の例が出る。
 
---voice のとき(voice_control.py):「ストップ」= スペースと同じ停止、「スタート」= 止める前の強さで自動狙い・自動発射をオン。
+音声(既定でオン。--no-voice で切る。voice_control.py):「ストップ」= スペースと同じ停止、「スタート」= 止める前の強さで自動狙い・自動発射をオン。
 StickS3 のボタンは操作に使わない(表示とログだけ)。認識結果は voice_logs/voice_<セッション>.csv。記録は shots/shots_<セッション>.csv(Git で共有する)、録画は shots/session_<セッション>.mp4。
 """
 
@@ -291,8 +291,9 @@ def parse_args(argv=None):
     parser.add_argument("--no-record", action="store_true", help="録画しない")
     parser.add_argument("--motor-trace", action="store_true",
                         help="モーターの制御の記録(角度・目標・速さ・電流)を logs/motor_trace_<日時>.csv に残す")
-    parser.add_argument("--voice", action="store_true",
-                        help="StickS3 のマイクの声(「スタート」「ストップ」)でも操作する(UDP で受信。voice/settings.py)")
+    parser.add_argument("--voice", action=argparse.BooleanOptionalAction, default=True,
+                        help="StickS3 のマイクの声(「スタート」「ストップ」)でも操作する(UDP で受信。voice/settings.py)。"
+                             "既定でオン。--no-voice で使わない。使えないとき(部品が無い・ポートが開けない)は音声なしで続ける")
     parser.add_argument("--voice-model", default=None, help="--voice の Whisper のモデル(既定 large-v3-turbo)")
     parser.add_argument("--voice-device", default="auto", choices=["auto", "cuda", "cpu"],
                         help="--voice の Whisper を動かす装置(既定 auto)")

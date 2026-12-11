@@ -297,7 +297,8 @@ class AutoMainVoiceTest(unittest.TestCase):
     def test_args(self):
         import auto_main
         args = auto_main.parse_args([])
-        self.assertFalse(args.voice)
+        self.assertTrue(args.voice)                 # 既定でオン
+        self.assertFalse(auto_main.parse_args(["--no-voice"]).voice)
         args = auto_main.parse_args(["--voice", "--voice-model", "small", "--voice-device", "cpu"])
         self.assertEqual((args.voice, args.voice_model, args.voice_device, args.voice_device_id),
                          (True, "small", "cpu", "RACKET2"))
