@@ -7,7 +7,8 @@
     集まったら次の強さへ進む(受け手は強さごとに1か所に立てばよい)。全部集まったら自動発射を止める。
   - 結果は普段の自動版と同じ(受け手が取った位置の自動判定、見送ったら Z/X/C キーか文章)。
     同じ記録フォルダに書くので、次に普段の自動版を起動すれば、更新された対応表がそのまま使われる。
-  - 数えるのは、このセッションで撃った「結果がある」発射と、自動判定の途中の発射。
+  - 数えるのは、このセッションで撃った「結果がある」発射と、自動判定の途中の発射。角度は問わない
+    (手で角度を変えて 1 キーで撃っても数える。学習は撃った時の角度で計算するので、どの角度でも使える)。
     結果が付かなかった発射は数えない(その分もう一度撃つ)。
 """
 
@@ -21,8 +22,6 @@ import config
 from shots import Shot
 
 log = logging.getLogger("launcher.speed_learn")
-
-PITCH_MATCH_DEG = 0.5   # この角度の差までを「ドライブの角度で撃った発射」として数える
 
 
 @dataclass
@@ -63,8 +62,6 @@ class SpeedLearnPlan:
         judging = set(judging_ids)
         out: Dict[int, int] = {}
         for s in session_shots:
-            if s.pitch_deg is None or abs(s.pitch_deg - config.DRIVE_PITCH_DEG) > PITCH_MATCH_DEG:
-                continue
             if s.label_source() is None and s.shot_id not in judging:
                 continue
             out[s.speed] = out.get(s.speed, 0) + 1

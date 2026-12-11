@@ -802,9 +802,9 @@ class SpeedLearnTest(unittest.TestCase):
         unlabeled = make_shot(1, speed=1, pitch=config.DRIVE_PITCH_DEG)
         judging = make_shot(2, speed=1, pitch=config.DRIVE_PITCH_DEG)
         labeled = make_shot(3, speed=1, pitch=config.DRIVE_PITCH_DEG, quick_label="ok")
-        other_pitch = make_shot(4, speed=1, pitch=-10.0, quick_label="ok")
+        other_pitch = make_shot(4, speed=1, pitch=-0.4, quick_label="ok")   # 手で角度を変えても数える
         counts = SpeedLearnPlan.counts([unlabeled, judging, labeled, other_pitch], judging_ids=[2])
-        self.assertEqual(counts, {1: 2})
+        self.assertEqual(counts, {1: 3})
 
     def test_stopped_roller_is_not_restarted(self):
         self.launcher.speed = 0
