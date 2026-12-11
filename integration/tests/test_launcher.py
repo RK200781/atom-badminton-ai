@@ -50,9 +50,12 @@ class LauncherTest(unittest.TestCase):
         self.launcher = Launcher(self.motors, self.feeder)
 
     def make_ready(self):
-        self.launcher.set_speed(2)
-        self.clock.t += config.ROLLER_SPINUP_SEC + 0.1
+        """強さ2にして、出力を上げ終わり(20→50%)、回転待ちが終わった状態にする(受信は約10msごと)。"""
         self.feeder.handle_line(b"1\r\n", self.clock.t)
+        self.launcher.set_speed(2)
+        for _ in range(int((3 * config.ROLLER_RAMP_STEP_SEC + config.ROLLER_SPINUP_SEC + 0.1) / 0.01)):
+            self.clock.t += 0.01
+            self.feeder.handle_line(b"1\r\n", self.clock.t)
 
     def test_fire_when_ready(self):
         self.make_ready()

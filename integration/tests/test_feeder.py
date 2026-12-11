@@ -126,15 +126,66 @@ class FeederTest(unittest.TestCase):
 
     def make_ready(self):
         """強さ2にして、回転待ちが終わり、シャトルを検知している状態にする。"""
-        self.feeder.set_speed(2)
-        self.clock.t += config.ROLLER_SPINUP_SEC + 0.1
         self.feeder.handle_line(b"1\r\n", self.clock.t)
+        self.feeder.set_speed(2)
+        self.ramp(3 * config.ROLLER_RAMP_STEP_SEC + config.ROLLER_SPINUP_SEC + 0.1)   # 20→30→40→50%
+
+    def ramp(self, seconds):
+        """受信が約10msごとに届いたことにして、時間を進める(段階的に上げる処理が進む)。"""
+        for _ in range(int(seconds / 0.01)):
+            self.clock.t += 0.01
+            self.feeder.handle_line(b"1\r\n", self.clock.t)
+
+    def sent(self):
+        return [w.decode().strip() for w in self.ser.written]
 
     def test_set_speed_sends_command(self):
-        for speed in (0, 1, 2, 3):
+        for speed in (3, 2, 1, 0):                  # 弱くするとき・止めるときは、すぐその値
             self.feeder.set_speed(speed)
+            self.ramp(3.0)
             self.assertEqual(self.ser.written[-1], f"0,{speed}\r\n".encode())
             self.assertEqual(self.feeder.snapshot().speed, speed)
+
+    def test_speed_up_is_gradual(self):
+        """強くするときは、出力を少しずつ上げる(一度に上げると反動で発射機の頭が持ち上がる。2026-12-11)。"""
+        self.feeder.handle_line(b"1\r\n", self.clock.t)
+        self.feeder.set_speed(3)
+        self.assertEqual(self.sent(), ["0,1"])      # 止まっているところからは 20%(強さ 1)で回し始める
+        self.ramp(3.0)
+        self.assertEqual(self.sent(), ["0,1", "0,30", "0,40", "0,2", "0,60", "0,70", "0,80", "0,90", "0,3"])
+        # 1 段ごとに ROLLER_RAMP_STEP_SEC 空ける・上げ終わってから回転待ち → それまでは撃たない
+        self.feeder.set_speed(1)
+        self.ser.written.clear()
+        self.feeder.set_speed(3)
+        steps = 8                                   # 20% → 30 … 100%(最初の 30% はすぐ送る)
+        self.ramp((steps - 1) * config.ROLLER_RAMP_STEP_SEC + config.ROLLER_SPINUP_SEC - 0.1)
+        self.assertTrue(any("回転待ち" in r for r in self.feeder.block_reasons(hold_running=True)))
+        self.ramp(0.2)
+        self.assertEqual(self.feeder.block_reasons(hold_running=True), [])
+        self.assertEqual(self.sent()[-1], "0,3")
+        self.assertEqual(len(self.sent()), steps)
+
+    def test_speed_up_steps_are_spaced(self):
+        self.feeder.handle_line(b"1\r\n", self.clock.t)
+        self.feeder.set_speed(2)
+        self.ramp(config.ROLLER_RAMP_STEP_SEC - 0.02)
+        self.assertEqual(self.sent(), ["0,1"])
+        self.ramp(0.03)
+        self.assertEqual(self.sent(), ["0,1", "0,30"])
+
+    def test_arduino_idle_stop_then_restart_is_gradual(self):
+        """Arduino は検知なし10秒でローラーを止め、シャトルが入ると最後の値で回し直す → 先に 20% に下げておく。"""
+        self.feeder.handle_line(b"1\r\n", self.clock.t)
+        self.feeder.set_speed(3)
+        self.ramp(3.0)
+        self.ser.written.clear()
+        for _ in range(int((config.ARDUINO_NO_SHUTTLE_TIMEOUT_SEC + 0.5) / 0.01)):
+            self.clock.t += 0.01
+            self.feeder.handle_line(b"0\r\n", self.clock.t)
+        self.assertEqual(self.sent(), ["0,1"])     # 20% にしておく(Arduino は止めているので回らない)
+        self.ramp(3.0)                              # シャトルが入った → 20% から少しずつ上げ直す
+        self.assertEqual(self.sent(), ["0,1", "0,30", "0,40", "0,2", "0,60", "0,70", "0,80", "0,90", "0,3"])
+        self.assertEqual(self.feeder.snapshot().speed, 3)
 
     def test_set_speed_rejects_invalid(self):
         for bad in (4, -1, 100, "2", 1.5, True, None):
@@ -151,7 +202,7 @@ class FeederTest(unittest.TestCase):
         self.assertNotIn(b"1\r\n", self.ser.written)
 
     def test_fire_refused_during_spinup_then_allowed(self):
-        self.feeder.set_speed(2)
+        self.feeder.set_speed(1)                    # 止まっているところから 20%(段階なし)
         self.clock.t += config.ROLLER_SPINUP_SEC - 0.1
         self.feeder.handle_line(b"1\r\n", self.clock.t)
         sent, reasons = self.feeder.fire(hold_running=True)

@@ -6,8 +6,15 @@ Arduino(stattle.ino:ローラーと装填)の操作。
 
 Arduino との取り決め(stattle.ino で確認済み):
 - "0,N\\r\\n" … ローラーの強さを N にする(0=停止、1=弱20%、2=中50%、3=強100%)。ino:16〜20、231〜240
+                 N が 4〜100 なら、出力 N% にする(ino:237〜238)。強くするときの途中の値に使う。
 - "1\\r\\n"   … 発射。装填用モーターを約1回転させてシャトルをローラーへ送り込む。ino:21、157〜204
 - Arduino からは約10msごとに、シャトルを検知していれば "1"、していなければ "0" の行が届く。ino:108
+
+ローラーを強くするときは、出力を ROLLER_RAMP_STEP_SEC ごとに ROLLER_RAMP_STEP_PERCENT ずつ上げる
+(一度に上げると、回り始めの反動で発射機の頭が上に持ち上がる。2026-12-11 実機)。途中の段階は、
+Arduino から行が届くたび(約10msごと)に進める。上げ終わってから ROLLER_SPINUP_SEC 待つまで発射しない。
+Arduino は検知なしが10秒続くとローラーを止め、シャトルが入った瞬間に最後に受けた値で回し直すので、
+止まりそうになったら最初の出力に下げておき、シャトルが入ってからもう一度少しずつ上げる。
 
 Arduino は指令を無視しても何も返さないので、発射してよいかは Python 側で判定する
 (fire_block_reasons)。強さが0のときに送らないことで、Arduino の
@@ -109,6 +116,7 @@ class Feeder:
         self._clock = clock
         self._sleep = sleep
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()   # 書き込みは、メインのスレッドと受信スレッド(段階の途中)の両方から
         self._ser = None
         self._reader: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -121,6 +129,11 @@ class Feeder:
         self._roller_ready_at = 0.0
         self._last_fire_at: Optional[float] = None
         self._fire_result: Optional[str] = None
+        # ローラーの出力 [%]:Arduino に最後に送った値と、上げている途中の行き先
+        self._sent_percent = 0
+        self._ramp_target: Optional[int] = None      # 上げている途中なら行き先 [%]、それ以外は None
+        self._ramp_next_at = 0.0
+        self._ramp_wait_shuttle = False              # Arduino が止めた後、シャトルが入るのを待ってから上げる
 
     # ---- 接続 --------------------------------------------------------------
 
@@ -143,9 +156,13 @@ class Feeder:
         if self._ser is None:
             return
         try:
+            with self._lock:
+                self._ramp_target = None
+                self._ramp_wait_shuttle = False
             self._write("0,0")
             with self._lock:
                 self._speed = 0
+                self._sent_percent = 0
             log.info("Arduino にローラー停止(0,0)を送りました。")
         except Exception as e:
             log.error("Arduino に停止(0,0)を送れませんでした: %s", e)
@@ -168,16 +185,98 @@ class Feeder:
     # ---- 指令 --------------------------------------------------------------
 
     def set_speed(self, speed: int) -> None:
-        """ローラーの強さを 0〜3 で指定する。"""
+        """ローラーの強さを 0〜3 で指定する。強くするときは、出力を少しずつ上げる(途中は受信のたびに進める)。"""
         if isinstance(speed, bool) or speed not in VALID_SPEEDS:
             raise ValueError(f"強さは 0〜3 で指定してください: {speed!r}")
-        self._write(f"0,{speed}")
+        target = config.ROLLER_POWER_PERCENT[speed]
         now = self._clock()
         with self._lock:
-            if speed != self._speed:
-                self._speed = speed
-                self._roller_ready_at = now + config.ROLLER_SPINUP_SEC
-        log.info("ローラーの強さを %d(%s)にしました。", speed, config.SPEED_LABELS[speed])
+            sent = self._sent_percent
+            changed = speed != self._speed
+            self._speed = speed
+            self._ramp_wait_shuttle = False
+            if target <= sent:
+                self._ramp_target = None
+            else:
+                self._ramp_target = target
+                self._ramp_next_at = now + config.ROLLER_RAMP_STEP_SEC   # 受信スレッドが先に進めないように
+        if target <= sent:
+            self._write(f"0,{speed}")
+            with self._lock:
+                self._sent_percent = target
+                if changed:
+                    self._roller_ready_at = now + config.ROLLER_SPINUP_SEC
+            log.info("ローラーの強さを %d(%s)にしました。", speed, config.SPEED_LABELS[speed])
+            return
+        first = self._ramp_step(sent, target)
+        self._send_percent(first)
+        steps = len(self._ramp_values(first, target))
+        with self._lock:
+            if self._sent_percent >= target:
+                self._ramp_target = None
+            self._roller_ready_at = now + steps * config.ROLLER_RAMP_STEP_SEC + config.ROLLER_SPINUP_SEC
+        log.info("ローラーの強さを %d(%s)にします(出力を %d%% から少しずつ上げます。約 %.1f 秒)。",
+                 speed, config.SPEED_LABELS[speed], first, steps * config.ROLLER_RAMP_STEP_SEC)
+
+    # ---- ローラーの出力を少しずつ上げる -------------------------------------------
+
+    @staticmethod
+    def _ramp_step(current: int, target: int) -> int:
+        """current [%] から1段上げた値(target を超えない)。止まっていれば最初の出力から。"""
+        return min(target, max(current + config.ROLLER_RAMP_STEP_PERCENT, config.ROLLER_RAMP_START_PERCENT))
+
+    @classmethod
+    def _ramp_values(cls, current: int, target: int) -> List[int]:
+        """current の次から target までに送る値。"""
+        out = []
+        while current < target:
+            current = cls._ramp_step(current, target)
+            out.append(current)
+        return out
+
+    def _send_percent(self, percent: int) -> None:
+        """出力 percent [%] を送る。強さ 1〜3 と同じ値なら強さの番号で、それ以外は % で送る(4〜100)。"""
+        mode = next((s for s, p in config.ROLLER_POWER_PERCENT.items() if p == percent), None)
+        if mode is None and not 4 <= percent <= 100:
+            raise ValueError(f"ローラーの出力は 4〜100% で送ります: {percent}")
+        self._write(f"0,{mode if mode is not None else percent}")
+        with self._lock:
+            self._sent_percent = percent
+
+    def advance_ramp(self, now: float) -> None:
+        """受信のたびに呼ぶ:時間が来ていれば出力を1段上げる。Arduino が止めそうなら最初の出力に下げておく。"""
+        with self._lock:
+            if self._ser is None:
+                return
+            # Arduino は検知なしが10秒続くとローラーを止め、シャトルが入った瞬間に最後の値で回し直す。
+            # そこで一度に 100% にならないよう、最初の出力に下げておき、シャトルが入ってから上げ直す。
+            idle = now - self._last_present_at > config.ARDUINO_NO_SHUTTLE_TIMEOUT_SEC
+            drop = (idle and not self._ramp_wait_shuttle and self._detected is False
+                    and self._sent_percent > config.ROLLER_RAMP_START_PERCENT)
+            if drop:
+                self._ramp_wait_shuttle = True
+                self._ramp_target = None
+            step = None
+            if (not drop and self._ramp_target is not None and not self._ramp_wait_shuttle
+                    and now >= self._ramp_next_at):
+                step = self._ramp_step(self._sent_percent, self._ramp_target)
+        if drop:
+            self._send_percent(config.ROLLER_RAMP_START_PERCENT)
+            log.info("シャトルが %.0f 秒入っていないので Arduino がローラーを止めます。次に入ったとき一度に強く回らないよう、"
+                     "出力を %d%% にしておきます。", config.ARDUINO_NO_SHUTTLE_TIMEOUT_SEC, config.ROLLER_RAMP_START_PERCENT)
+            return
+        if step is None:
+            return
+        self._send_percent(step)
+        with self._lock:
+            self._ramp_next_at = now + config.ROLLER_RAMP_STEP_SEC
+            if self._ramp_target is not None and step >= self._ramp_target:
+                self._ramp_target = None
+                done = True
+            else:
+                done = False
+        if done:
+            log.info("ローラーの出力が %d%% になりました。", step)
 
     def fire(self, hold_running: bool) -> Tuple[bool, List[str]]:
         """条件がそろっていれば "1" を送る。(送ったか, 送らなかった理由) を返す。"""
@@ -199,7 +298,8 @@ class Feeder:
     def _write(self, command: str) -> None:
         if self._ser is None:
             raise RuntimeError("Arduino に接続していません")
-        self._ser.write(f"{command}\r\n".encode("ascii"))
+        with self._write_lock:
+            self._ser.write(f"{command}\r\n".encode("ascii"))
 
     # ---- 状態 --------------------------------------------------------------
 
@@ -234,6 +334,7 @@ class Feeder:
                     self.handle_line(line, now)
                 else:
                     self.check_fire_timeout(now)
+                    self.advance_ramp(now)
         except Exception as e:
             if self._stop_event.is_set():
                 return  # 閉じている最中のエラーは無視する
@@ -252,10 +353,19 @@ class Feeder:
                 # Arduino は検知なしが 10 秒続くとローラーを止め、シャトルが入った瞬間に
                 # 元の強さで回し直す(ino:119〜121)。そのときは回転待ちをやり直す。
                 was_absent_long = now - self._last_present_at > config.ARDUINO_NO_SHUTTLE_TIMEOUT_SEC
-                if self._detected is not True and was_absent_long and self._speed in (1, 2, 3):
-                    self._roller_ready_at = now + config.ROLLER_SPINUP_SEC
-                    log.info("シャトルを検知しました。Arduino がローラーを回し直すので %.1f 秒待ちます。",
-                             config.ROLLER_SPINUP_SEC)
+                restart = self._detected is not True and (was_absent_long or self._ramp_wait_shuttle)
+                if restart and self._speed in (1, 2, 3):
+                    target = config.ROLLER_POWER_PERCENT[self._speed]
+                    steps = 0
+                    if self._ramp_wait_shuttle:   # 最初の出力で回り始めたので、ここから少しずつ上げる
+                        self._ramp_wait_shuttle = False
+                        if target > self._sent_percent:
+                            self._ramp_target = target
+                            self._ramp_next_at = now + config.ROLLER_RAMP_STEP_SEC
+                            steps = len(self._ramp_values(self._sent_percent, target))
+                    wait = steps * config.ROLLER_RAMP_STEP_SEC + config.ROLLER_SPINUP_SEC
+                    self._roller_ready_at = now + wait
+                    log.info("シャトルを検知しました。Arduino がローラーを回し直すので %.1f 秒待ちます。", wait)
                 self._last_present_at = now
             self._detected = value
             self._detected_at = now
@@ -264,6 +374,7 @@ class Feeder:
         if result == FIRE_CONFIRMED:
             log.info("発射を確認しました(シャトル検知が 1→0)。")
         self.check_fire_timeout(now)
+        self.advance_ramp(now)
 
     def check_fire_timeout(self, now: float) -> None:
         with self._lock:
