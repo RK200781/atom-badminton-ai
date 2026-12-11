@@ -224,11 +224,7 @@ class AimModel:
 
     @staticmethod
     def _solve_drive(yaw, person_yaw, person_dist, target, speed, v0, warnings) -> AimSolution:
-        """ドライブ:pitch は DRIVE_PITCH_DEG に固定(距離で変えない)。受け手がその場で取れる距離かだけ確かめる。"""
-        if person_dist < config.DRIVE_MIN_DISTANCE_CM:
-            warnings.append(f"ドライブには近すぎます({config.DRIVE_MIN_DISTANCE_CM / 100:.1f}m 以上離れてください)")
-        elif person_dist > config.DRIVE_MAX_DISTANCE_CM:
-            warnings.append(f"ドライブでは届きません({config.DRIVE_MAX_DISTANCE_CM / 100:.1f}m より近づいてください)")
+        """ドライブ:pitch は DRIVE_PITCH_DEG に固定(距離で変えない)。距離では撃つ・撃たないも決めない。"""
         if speed != config.DRIVE_SPEED:
             warnings.append(f"ドライブの強さは {config.DRIVE_SPEED} です(今は {speed})")
         return AimSolution(yaw, config.DRIVE_PITCH_DEG, person_yaw, person_dist, target, None, v0, warnings)

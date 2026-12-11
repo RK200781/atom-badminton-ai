@@ -361,8 +361,8 @@ class AimingTest(unittest.TestCase):
             sol = m.solve(30.0, z, config.DRIVE_SPEED)
             self.assertEqual(sol.warnings, [])
             self.assertEqual(sol.pitch_deg, config.DRIVE_PITCH_DEG)
-        self.assertTrue(any("近すぎ" in w for w in m.solve(0.0, 300.0, config.DRIVE_SPEED).warnings))
-        self.assertTrue(any("届きません" in w for w in m.solve(0.0, 800.0, config.DRIVE_SPEED).warnings))
+        for z in (100.0, 300.0, 800.0, 1200.0):        # 近くても遠くても警告なし(距離では撃つ・撃たないを決めない)
+            self.assertEqual(m.solve(0.0, z, config.DRIVE_SPEED).warnings, [])
         self.assertTrue(m.solve(0.0, 500.0, 3).warnings)    # ドライブの強さと違う
         self.assertEqual(m.choose_speed(0.0, 900.0)[0], config.DRIVE_SPEED)
 
@@ -542,6 +542,19 @@ class AutoControllerTest(unittest.TestCase):
         self.assertEqual(self.launcher.fires, 1)
         self.step(n=int(config.AUTO_FIRE_INTERVAL_SEC / 0.05) + 2)
         self.assertEqual(self.launcher.fires, 2)
+
+    def test_auto_fire_ignores_distance(self):
+        """距離では撃つ・撃たないを決めない:近すぎても遠すぎても、止まっていれば撃つ。"""
+        for arc in (ballistics.ARC_LOW, ballistics.ARC_HIGH):
+            for z in (100.0, 2000.0):
+                with self.subTest(arc=arc, z=z):
+                    self.setUp()
+                    self.ctl.arc = arc
+                    self.ctl.toggle_aim()
+                    self.ctl.toggle_fire()
+                    self.step(person_xz=(0.0, z), n=40)
+                    self.assertEqual(self.launcher.fires, 1)
+                    self.tearDown()
 
     def test_auto_fire_waits_for_motors(self):
         self.launcher.settle = False

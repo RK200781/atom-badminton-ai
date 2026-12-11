@@ -32,7 +32,6 @@ REASON_AIM_OFF = "自動狙いがオフ(M キー)"
 REASON_PERSON_LOST = "人を見失っています"
 REASON_PERSON_MOVING = "人が動いています"
 REASON_NO_PITCH = "強さが 0 なので pitch が決まっていません"
-REASON_OUT_OF_RANGE = "届かない・近すぎる距離です"
 REASON_NOT_SETTLED = "狙いを合わせている途中です"
 REASON_MOTORS_STOPPED = "モーターの保持ループが止まっています"
 
@@ -250,11 +249,9 @@ class AutoController:
             reasons.append(REASON_PERSON_LOST)
         elif not self._person_stable(now):
             reasons.append(REASON_PERSON_MOVING)
-        if sol is not None:
-            if sol.pitch_deg is None:
-                reasons.append(REASON_NO_PITCH)
-            elif any("届きません" in w or "近すぎ" in w for w in sol.warnings):
-                reasons.append(REASON_OUT_OF_RANGE)
+        # 距離では撃つ・撃たないを決めない(距離で決めるのは角度・強さだけ。届かない・近すぎる警告は画面に出すだけ)
+        if sol is not None and sol.pitch_deg is None:
+            reasons.append(REASON_NO_PITCH)
         if self.aim_enabled and not settled:
             reasons.append(REASON_NOT_SETTLED)
         if self._last_fire is not None and now - self._last_fire < config.AUTO_FIRE_INTERVAL_SEC:

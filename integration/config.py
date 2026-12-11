@@ -241,9 +241,6 @@ AIM_ARC_DEFAULT = "low"
 # 低くしたい・高くしたいときは DRIVE_PITCH_DEG を変える(プラスが下向き。1° で 5m 先 約 9cm)。
 DRIVE_PITCH_DEG = 1.2
 DRIVE_SPEED = 2
-# この距離(発射口から人まで)の外では自動発射しない(2026-12-09 に取れた範囲 4.4〜6.5m に少し余裕)
-DRIVE_MIN_DISTANCE_CM = 400.0
-DRIVE_MAX_DISTANCE_CM = 700.0
 
 # ---- 自動で狙う(auto_controller.py) ----
 PERSON_SMOOTHING_SEC = 0.6      # 人の立ち位置は、この時間の中央値を使う(揺れでモーターがガタつかないように)
