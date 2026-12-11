@@ -25,6 +25,7 @@ from aiming import AimModel, AimSolution
 from catch_label import estimate_catch
 from feedback import HELP_TEXT, parse_command
 from shots import QUICK_LABEL_TEXT, Shot, ShotLog
+from speed_learn import SpeedLearnPlan, SpeedLearnStatus
 
 log = logging.getLogger("launcher.auto")
 
@@ -34,6 +35,7 @@ REASON_PERSON_MOVING = "人が動いています"
 REASON_NO_PITCH = "強さが 0 なので pitch が決まっていません"
 REASON_NOT_SETTLED = "狙いを合わせている途中です"
 REASON_MOTORS_STOPPED = "モーターの保持ループが止まっています"
+REASON_SPEED_LEARN_DONE = "速度学習は全部の強さで集まりました"
 
 
 @dataclass
@@ -52,6 +54,7 @@ class AutoStatus:
     recent_shots: List[Shot] = field(default_factory=list)
     judging_ids: List[int] = field(default_factory=list)   # 自動判定の途中の発射の番号
     speed_pending: bool = False          # 人を見つけたら強さを自動で決める(声の「スタート」の後)
+    speed_learn: Optional[SpeedLearnStatus] = None   # 速度学習版のときの進み具合
 
 
 @dataclass
@@ -65,7 +68,7 @@ class _PendingCatch:
 
 class AutoController:
     def __init__(self, launcher, shot_log: ShotLog, model: Optional[AimModel] = None, video=None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, speed_learn: Optional[SpeedLearnPlan] = None):
         self.launcher = launcher
         self.shot_log = shot_log
         self.model = model or AimModel()
@@ -87,12 +90,19 @@ class AutoController:
         self._aim_since = None          # _aim_point を決めた時刻
         self._speed_for = None          # 強さを選んだときの _aim_since(狙う立ち位置が変わったら選び直す)
         self._pending: List[_PendingCatch] = []
+        # 速度学習版:弾道はドライブに固定し、強さは speed_learn が決める
+        self.speed_learn = speed_learn
+        self._speed_learn_status: Optional[SpeedLearnStatus] = None
+        if speed_learn is not None:
+            self.arc = ballistics.ARC_LOW
         # 学習の計算に使う表を先に作っておく(学習のたびに作ると、その間モーターの制御が止まって発射機が頭を振る)
         made = ballistics.prepare_fit_tables([config.CATCH_HEIGHT_CM, config.MANUAL_LABEL_HEIGHT_CM])
         if made:
             log.info("学習の計算に使う表を作りました(%d 個)。", made)
         self.model.learn(self.shot_log.all())
         log.info("学習した値: %s", self.model.describe())
+        if speed_learn is not None:
+            self._update_speed_learn()
 
     # ---- モードの切り替え ----------------------------------------------------------
 
@@ -115,6 +125,9 @@ class AutoController:
 
     def toggle_arc(self) -> None:
         """弾道を 低い(ドライブ)⇔ 高い(ロブ)で切り替える。自動狙いがオンなら、すぐに狙い直す。"""
+        if self.speed_learn is not None:
+            log.warning("速度学習版では、弾道はドライブのままです。")
+            return
         self.arc = ballistics.ARC_HIGH if self.arc == ballistics.ARC_LOW else ballistics.ARC_LOW
         log.info("弾道: %s", ballistics.ARC_LABELS[self.arc])
         self._speed_for = None   # 弾道で届く範囲が変わるので、強さも選び直す
@@ -146,6 +159,9 @@ class AutoController:
         """
         if not self.aim_enabled or self._aim_point is None or not status.motors.running:
             return
+        if self.speed_learn is not None:
+            self._speed_learn_speed(status)
+            return
         if self._speed_for == self._aim_since:
             return
         current = status.feeder.speed if status.feeder.speed in (1, 2, 3) else None
@@ -159,6 +175,31 @@ class AutoController:
             return
         self.launcher.set_speed(speed)
         log.info("強さを自動で %d(%s)にしました:%s。", speed, config.SPEED_LABELS[speed], why)
+
+    def _update_speed_learn(self) -> Optional[SpeedLearnStatus]:
+        self._speed_learn_status = self.speed_learn.status(
+            self.shot_log.session_shots(), [p.shot.shot_id for p in self._pending], self.model.state)
+        return self._speed_learn_status
+
+    def _speed_learn_speed(self, status) -> None:
+        """速度学習版:今集めている強さにする。全部集まったら自動発射を止める。"""
+        st = self._speed_learn_status
+        if st.finished:
+            if self.fire_enabled:
+                self.fire_enabled = False
+                log.info("速度学習:全部の強さで %d 発ずつ集まったので、自動発射をオフにしました。学習した値: %s",
+                         self.speed_learn.shots_per_speed, self.model.describe())
+            return
+        current = status.feeder.speed if status.feeder.speed in (1, 2, 3) else None
+        if current is None and not self.speed_pending:
+            return   # ローラーを止めた後は勝手に回さない(M か「スタート」で回し始める)
+        self.speed_pending = False
+        if current != st.current:
+            self.launcher.set_speed(st.current)
+            row = next(r for r in st.rows if r.speed == st.current)
+            where = "" if row.catch_distance_cm is None else f"。今の学習の値では、発射口から約 {row.catch_distance_cm / 100:.1f}m で取れる高さ"
+            log.info("速度学習:強さ %d(%s)にしました(%d/%d 発)%s。", st.current, config.SPEED_LABELS[st.current],
+                     row.done, row.target, where)
 
     # ---- 毎周期 ----------------------------------------------------------------
 
@@ -217,6 +258,8 @@ class AutoController:
         self._update_person(person, now)
         self._update_aim_point(now)
         self._judge_pending(now)
+        if self.speed_learn is not None:
+            self._update_speed_learn()
         status = self.launcher.status()
         before = status.feeder.speed
         self._auto_speed(status)
@@ -254,6 +297,8 @@ class AutoController:
             reasons.append(REASON_NO_PITCH)
         if self.aim_enabled and not settled:
             reasons.append(REASON_NOT_SETTLED)
+        if self._speed_learn_status is not None and self._speed_learn_status.finished:
+            reasons.append(REASON_SPEED_LEARN_DONE)
         if self._last_fire is not None and now - self._last_fire < config.AUTO_FIRE_INTERVAL_SEC:
             reasons.append(f"前の発射から {config.AUTO_FIRE_INTERVAL_SEC:.0f} 秒たっていません")
         reasons.extend(status.fire_reasons)
@@ -277,6 +322,7 @@ class AutoController:
             recent_shots=shots[-4:],
             judging_ids=[p.shot.shot_id for p in self._pending],
             speed_pending=self.speed_pending,
+            speed_learn=self._speed_learn_status,
         )
 
     # ---- 発射 ------------------------------------------------------------------

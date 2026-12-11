@@ -242,6 +242,12 @@ AIM_ARC_DEFAULT = "low"
 DRIVE_PITCH_DEG = 1.2
 DRIVE_SPEED = 2
 
+# ---- 速度学習版(auto_main.py --speed-learn、speed_learn.py) ----
+# ドライブの角度のまま、強さごとに SPEED_LEARN_SHOTS 発ずつ撃って、強さと発射の速さの対応表を集め直す。
+# 学習に使った件数が少ない強さから順に集める。
+SPEED_LEARN_SHOTS = 10
+SPEED_LEARN_SPEEDS = (1, 2, 3)
+
 # ---- 自動で狙う(auto_controller.py) ----
 PERSON_SMOOTHING_SEC = 0.6      # 人の立ち位置は、この時間の中央値を使う(揺れでモーターがガタつかないように)
 PERSON_LOST_SEC = 1.0           # この時間、人を見失ったら、その場で止まる(新しい目標を出さない)

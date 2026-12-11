@@ -18,7 +18,8 @@ import config  # noqa: E402
 from aiming import AimModel, person_from_muzzle  # noqa: E402
 from catch_label import CatchResult, estimate_catch  # noqa: E402
 from auto_controller import (REASON_AIM_OFF, REASON_NOT_SETTLED, REASON_PERSON_LOST,  # noqa: E402
-                             REASON_PERSON_MOVING, AutoController)
+                             REASON_PERSON_MOVING, REASON_SPEED_LEARN_DONE, AutoController)
+from speed_learn import SpeedLearnPlan  # noqa: E402
 from feedback import parse_command, parse_feedback  # noqa: E402
 from motors import MotorState  # noqa: E402
 from shots import Shot, ShotLog  # noqa: E402
@@ -363,7 +364,7 @@ class AimingTest(unittest.TestCase):
             self.assertEqual(sol.pitch_deg, config.DRIVE_PITCH_DEG)
         for z in (100.0, 300.0, 800.0, 1200.0):        # 近くても遠くても警告なし(距離では撃つ・撃たないを決めない)
             self.assertEqual(m.solve(0.0, z, config.DRIVE_SPEED).warnings, [])
-        self.assertTrue(m.solve(0.0, 500.0, 3).warnings)    # ドライブの強さと違う
+        self.assertEqual(m.solve(0.0, 500.0, 3).pitch_deg, config.DRIVE_PITCH_DEG)   # 強さが違っても角度は同じ
         self.assertEqual(m.choose_speed(0.0, 900.0)[0], config.DRIVE_SPEED)
 
     def test_solve_high_arc_hits_distance(self):
@@ -548,13 +549,13 @@ class AutoControllerTest(unittest.TestCase):
         for arc in (ballistics.ARC_LOW, ballistics.ARC_HIGH):
             for z in (100.0, 2000.0):
                 with self.subTest(arc=arc, z=z):
+                    self.tearDown()
                     self.setUp()
                     self.ctl.arc = arc
                     self.ctl.toggle_aim()
                     self.ctl.toggle_fire()
                     self.step(person_xz=(0.0, z), n=40)
                     self.assertEqual(self.launcher.fires, 1)
-                    self.tearDown()
 
     def test_auto_fire_waits_for_motors(self):
         self.launcher.settle = False
@@ -748,6 +749,69 @@ class ConsoleInputTest(unittest.TestCase):
             got += list(c.lines())
             time.sleep(0.01)
         self.assertEqual(got, ["1m足りない\n", "右に30cm\n"])
+
+
+class SpeedLearnTest(unittest.TestCase):
+    """速度学習版:ドライブの角度のまま、件数の少ない強さから順に N 発ずつ撃って、全部集まったら止める。"""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.log = ShotLog(Path(self.dir.name), "s1")
+        self.clock = FakeClock()
+        self.launcher = FakeLauncher(speed=2)
+        self.ctl = AutoController(self.launcher, self.log, video=FakeVideo(), clock=self.clock,
+                                  speed_learn=SpeedLearnPlan(2))
+        self.ts = 0
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def step(self, n=1, person_xz=(30.0, 450.0)):
+        st = None
+        for _ in range(n):
+            self.clock.t += 0.05
+            self.ts += 1
+            st = self.ctl.tick(Person(self.ts, *person_xz))
+        return st
+
+    def test_cycles_speeds_at_drive_pitch_then_stops(self):
+        self.ctl.toggle_arc()                       # 弾道は変えられない
+        self.assertEqual(self.ctl.arc, ballistics.ARC_LOW)
+        self.ctl.toggle_aim()
+        self.ctl.toggle_fire()
+        st = self.step(n=int(60 / 0.05))
+        shots = self.log.session_shots()
+        self.assertEqual([s.speed for s in shots], [1, 1, 2, 2, 3, 3])   # 件数が同じなら弱い強さから
+        self.assertTrue(all(s.pitch_deg == config.DRIVE_PITCH_DEG for s in shots))
+        self.assertTrue(all(s.label_source() == "auto" for s in shots))   # 止まっている受け手 = その場で取った
+        self.assertTrue(st.speed_learn.finished)
+        self.assertFalse(self.ctl.fire_enabled)
+        self.assertIn(REASON_SPEED_LEARN_DONE, st.auto_fire_reasons)
+        self.assertEqual([(r.speed, r.done) for r in st.speed_learn.rows], [(1, 2), (2, 2), (3, 2)])
+        # 結果から学習した速さが入っている
+        self.assertTrue(all(r.learned_count == 2 for r in st.speed_learn.rows))
+
+    def test_order_prefers_speeds_with_few_learned_shots(self):
+        plan = SpeedLearnPlan(3)
+        plan.start({1: 0, 2: 51, 3: 4})
+        self.assertEqual(plan.order, [1, 3, 2])
+        self.assertEqual(plan.current_speed({1: 3, 3: 1}), 3)
+        self.assertIsNone(plan.current_speed({1: 3, 2: 3, 3: 3}))
+
+    def test_unlabeled_shots_are_not_counted(self):
+        unlabeled = make_shot(1, speed=1, pitch=config.DRIVE_PITCH_DEG)
+        judging = make_shot(2, speed=1, pitch=config.DRIVE_PITCH_DEG)
+        labeled = make_shot(3, speed=1, pitch=config.DRIVE_PITCH_DEG, quick_label="ok")
+        other_pitch = make_shot(4, speed=1, pitch=-10.0, quick_label="ok")
+        counts = SpeedLearnPlan.counts([unlabeled, judging, labeled, other_pitch], judging_ids=[2])
+        self.assertEqual(counts, {1: 2})
+
+    def test_stopped_roller_is_not_restarted(self):
+        self.launcher.speed = 0
+        self.ctl.toggle_aim()
+        self.ctl.speed_pending = False              # 「5」で止めた後と同じ
+        self.step(n=40)
+        self.assertEqual(self.launcher.speeds, [])
 
 
 if __name__ == "__main__":

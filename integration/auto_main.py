@@ -8,6 +8,8 @@
     python auto_main.py --camera-file X.mp4 カメラの代わりに動画ファイルを使う
     python auto_main.py --no-record         録画しない
     python auto_main.py --voice             StickS3 のマイクの声(「スタート」「ストップ」)でも操作する
+    python auto_main.py --speed-learn       速度学習版:ドライブの角度のまま強さ 1〜3 を順に撃って、
+                                            強さと発射の速さの対応表を集め直す(speed_learn.py)
 
 手動版(main.py)のキー操作はすべてそのまま使える。追加のキー:
     M        自動狙い オン/オフ(人に向けて yaw・pitch を合わせる)
@@ -46,6 +48,7 @@ from camera import CameraError
 from feedback import HELP_TEXT
 from session_video import SessionVideo
 from shots import ShotLog
+from speed_learn import SpeedLearnPlan
 from voice_control import VoiceControl
 
 log = logging.getLogger("launcher.auto_main")
@@ -136,6 +139,8 @@ class AutoScreen(manual.Screen):
                     lines.append((f"   ・{r}", YELLOW))
             else:
                 lines.append(("  自動発射: 条件がそろいました", GREEN))
+        if a.speed_learn is not None:
+            lines.extend(speed_learn_lines(a.speed_learn))
         if self.voice_lines is not None:
             lines.extend(self.voice_lines)
         lines.append((f"  学習: {a.model_text}", GRAY))
@@ -149,6 +154,22 @@ class AutoScreen(manual.Screen):
                 result = result or "(結果がありません。Z/X/C キーか文章で入力)"
             lines.append((f"  #{shot.shot_id} 強さ{shot.speed} pitch {shot.pitch_deg:+.1f}° → {result}", color))
         return lines
+
+
+def speed_learn_lines(st):
+    """速度学習版の進み具合:強さごとの集まった数、学習した速さ、立つ位置の目安。"""
+    if st.finished:
+        lines = [("速度学習: 全部の強さで集まりました(自動発射はオフ)。Q で終了してください", GREEN)]
+    else:
+        lines = [(f"速度学習: いまは強さ {st.current} を集めています(角度 {config.DRIVE_PITCH_DEG:+.1f}° 固定)", GREEN)]
+    for r in st.rows:
+        v = "---" if r.speed_ms is None else f"{r.speed_ms:.1f}m/s"
+        guess = "" if r.catch_distance_cm is None else f"  目安 約{r.catch_distance_cm / 100:.1f}m"
+        mark = "▶ " if r.speed == st.current else "  "
+        color = WHITE if r.speed == st.current else GRAY
+        lines.append((f"  {mark}強さ{r.speed}: {r.done}/{r.target} 発  学習した速さ {v}({r.learned_count}件){guess}",
+                      color))
+    return lines
 
 
 def voice_screen_lines(vs, control: VoiceControl, last_result):
@@ -278,6 +299,9 @@ def parse_args(argv=None):
     parser.add_argument("--voice-device-id", default="RACKET2", help="--voice で受け付ける StickS3 の装置ID")
     parser.add_argument("--voice-audio-port", type=int, default=5004, help="--voice の音声の UDP ポート")
     parser.add_argument("--voice-imu-port", type=int, default=5001, help="--voice の IMU・ボタンの UDP ポート")
+    parser.add_argument("--speed-learn", nargs="?", type=int, const=config.SPEED_LEARN_SHOTS, default=None,
+                        metavar="N", help="速度学習版:ドライブの角度のまま、強さ 1〜3 を N 発ずつ撃って"
+                                          f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
     parser.add_argument("--shots-dir", type=Path, default=config.SHOTS_DIR,
                         help=f"発射の記録と録画のフォルダ(学習はここの shots_*.csv すべてから)。既定: {config.SHOTS_DIR}")
     args = parser.parse_args(argv)
@@ -296,7 +320,11 @@ def main(argv=None) -> int:
     shot_log = ShotLog(args.shots_dir, session)
     video = None if args.no_record else SessionVideo(args.shots_dir, session)
     launcher = manual.build_launcher(args)
-    controller = AutoController(launcher, shot_log, video=video)
+    plan = SpeedLearnPlan(args.speed_learn) if args.speed_learn else None
+    controller = AutoController(launcher, shot_log, video=video, speed_learn=plan)
+    if plan is not None:
+        log.info("速度学習版です。M(自動狙い)と F(自動発射)か、声の「スタート」で始めます。"
+                 "受け手は、画面の「目安」の距離あたりに立って、飛んできたシャトルを取ってください。")
     console = ConsoleInput()
     voice = voice_log = None
     voice_control = VoiceControl(launcher, controller)

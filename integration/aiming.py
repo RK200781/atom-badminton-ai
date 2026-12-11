@@ -225,8 +225,6 @@ class AimModel:
     @staticmethod
     def _solve_drive(yaw, person_yaw, person_dist, target, speed, v0, warnings) -> AimSolution:
         """ドライブ:pitch は DRIVE_PITCH_DEG に固定(距離で変えない)。距離では撃つ・撃たないも決めない。"""
-        if speed != config.DRIVE_SPEED:
-            warnings.append(f"ドライブの強さは {config.DRIVE_SPEED} です(今は {speed})")
         return AimSolution(yaw, config.DRIVE_PITCH_DEG, person_yaw, person_dist, target, None, v0, warnings)
 
     def predicted_distance(self, pitch_deg: float, speed: int) -> Optional[float]:
