@@ -523,13 +523,13 @@ def main(argv=None) -> int:
         launcher.start()
         if camera_worker is not None:
             camera_worker.start()
+            manual.open_camera_window()
         if not args.no_rally:
             if camera_worker is not None:
                 rally = RallyJudge(camera_worker.shuttle_track, camera_worker.person_track, camera_worker.width)
             else:
                 rally = RallyJudge(lambda a, b: [], lambda a, b: [], 1.0)
             events.add(rally.on_event)
-            manual.open_camera_window()
         if args.voice:
             voice, voice_log, gemini_log = start_voice(args, session)
             if voice is not None:
