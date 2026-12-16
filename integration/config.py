@@ -328,3 +328,30 @@ AUTO_SPEED_TOLERANCE_CM = 50.0
 AUTO_SPEED_MAX_REACH = 0.85
 # 学習に使った発射がこの件数以上ある強さを「学習済み」として優先する(速さの見積もりが確か)
 AUTO_SPEED_MIN_SHOTS = 3
+
+
+# ============================================================
+# IMU とカメラの時刻合わせ・練習の記録(段階1。imu_sync.py、practice_log.py、camera_latency.py)
+# ============================================================
+
+# 練習の記録(IMU と出来事)。**Git の管理外**(.gitignore)。発射の記録 shots_*.csv とは別のファイルに書く
+PRACTICE_LOG_DIR = _Path(__file__).resolve().parent / "practice_logs"
+
+# カメラの遅れ:映像の時刻(取得した直後の monotonic)から引く秒数。**仮の値**。
+# camera_latency.py で測って入れる(ラケットを台に当てて止めた時刻を、IMU の衝撃と映像で比べる)
+CAMERA_LATENCY_SEC = 0.0
+
+# StickS3 の時刻 → PC の時刻:「PC で受け取った時刻 − StickS3 の時刻」の、直近この秒数の最小値を基準にする
+# (Wi-Fi の遅れが一番小さかったパケット)。長いほど遅れの揺れに強く、短いほど時計の速さのずれに追いつく。**仮の値**
+IMU_SYNC_WINDOW_SEC = 20.0
+# 基準がこの秒数より大きくずれたら、StickS3 の再起動とみなして基準を作り直す。**仮の値**
+IMU_REBOOT_JUMP_SEC = 1.0
+# 後の段階が「時刻 t0〜t1 の IMU」を取り出すためにためておく秒数
+IMU_BUFFER_SEC = 10.0
+# この秒数 IMU が届かなければ「受信なし」と表示する
+IMU_ALIVE_SEC = 1.0
+
+# camera_latency.py:加速度の大きさ [G] がこれを超えたら衝撃とみなす(**仮の値**。静止で約 1G)
+IMPACT_ACCEL_G = 4.0
+# 衝撃の後この秒数は、次の衝撃を数えない(跳ね返りを 1 回に数える)
+IMPACT_MIN_GAP_SEC = 1.0

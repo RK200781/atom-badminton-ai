@@ -914,6 +914,20 @@ class AutoMainTest(unittest.TestCase):
         self.assertIn("VOICEVOX を使えません", text)
         self.assertEqual(auto_main.assistant_screen_lines(None), [])
 
+    def test_imu_screen_line_and_practice_args(self):
+        import auto_main
+        from imu_sync import ImuSyncStatus
+        self.assertIn("使っていません", auto_main.imu_screen_line(None)[0])
+        self.assertIn("受信なし", auto_main.imu_screen_line(ImuSyncStatus(False, 0.0, None, False))[0])
+        text = auto_main.imu_screen_line(ImuSyncStatus(True, 99.0, 12.3, True, count=500))[0]
+        self.assertIn("受信中 99/秒", text)
+        self.assertIn("遅れの推定 12ms", text)
+        self.assertIn("準備中", auto_main.imu_screen_line(ImuSyncStatus(True, 99.0, 12.3, False))[0])
+        args = auto_main.parse_args([])
+        self.assertFalse(args.no_practice_log)
+        self.assertTrue(auto_main.parse_args(["--no-practice-log"]).no_practice_log)
+        self.assertIsNone(auto_main.start_practice_log(auto_main.parse_args(["--no-practice-log"]), "s"))
+
 
 if __name__ == "__main__":
     unittest.main()

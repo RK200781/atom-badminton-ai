@@ -38,6 +38,7 @@ import queue
 import secrets
 import sys
 import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -48,6 +49,8 @@ from auto_controller import AutoController, AutoStatus
 from ballistics import ARC_LABELS
 from camera import CameraError
 from feedback import HELP_TEXT
+from imu_sync import ImuSync
+from practice_log import PracticeLog
 from session_video import SessionVideo
 from shots import ShotLog
 from speed_learn import SpeedLearnPlan
@@ -177,6 +180,33 @@ def assistant_screen_lines(st):
         if err:
             lines.append((f"  {err}", RED))
     return lines
+
+
+def imu_screen_line(st):
+    """IMU の受信の有無、1 秒あたりの数、推定した遅れ(段階1)。"""
+    if st is None:
+        return ("IMU: 使っていません", GRAY)
+    if not st.receiving:
+        return (f"IMU: 受信なし(これまで {st.count} 個)", YELLOW)
+    delay = "---" if st.delay_ms is None else f"{st.delay_ms:.0f}ms"
+    extra = "" if st.settled else "、時刻合わせの準備中"
+    if st.lost or st.restarts:
+        extra += f"、抜け {st.lost}・再起動 {st.restarts}"
+    return (f"IMU: 受信中 {st.rate:.0f}/秒  遅れの推定 {delay}(カメラ {config.CAMERA_LATENCY_SEC * 1000:.0f}ms){extra}",
+            GREEN if st.settled else YELLOW)
+
+
+def start_practice_log(args, session):
+    """練習の記録を始める。作れなければ記録なしで続ける。"""
+    if args.no_practice_log:
+        return None
+    try:
+        plog = PracticeLog(args.practice_dir, session)
+    except OSError as e:
+        log.error("練習の記録を作れませんでした: %s(記録なしで続けます)", e)
+        return None
+    log.info("練習の記録: %s(IMU と出来事。Git の管理外)", plog.dir)
+    return plog
 
 
 def speed_learn_lines(st):
@@ -362,6 +392,10 @@ def parse_args(argv=None):
     parser.add_argument("--speed-learn", nargs="?", type=int, const=config.SPEED_LEARN_SHOTS, default=None,
                         metavar="N", help="速度学習版:ドライブの角度のまま、強さ 1〜3 を N 発ずつ撃って"
                                           f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
+    parser.add_argument("--no-practice-log", action="store_true",
+                        help="練習の記録(IMU と出来事。practice_logs/)を書かない")
+    parser.add_argument("--practice-dir", type=Path, default=config.PRACTICE_LOG_DIR,
+                        help=f"練習の記録のフォルダ。既定: {config.PRACTICE_LOG_DIR}")
     parser.add_argument("--shots-dir", type=Path, default=config.SHOTS_DIR,
                         help=f"発射の記録と録画のフォルダ(学習はここの shots_*.csv すべてから)。既定: {config.SHOTS_DIR}")
     args = parser.parse_args(argv)
@@ -385,6 +419,10 @@ def main(argv=None) -> int:
     if plan is not None:
         log.info("速度学習版です。M(自動狙い)と F(自動発射)か、声の「スタート」で始めます。"
                  "受け手は、画面の「目安」の距離あたりに立って、飛んできたシャトルを取ってください。")
+    plog = start_practice_log(args, session)
+    if plog is not None:
+        controller.on_event = plog.event
+    imu_sync = None
     console = ConsoleInput()
     voice = voice_log = gemini_log = None
     voice_control = VoiceControl(launcher, controller)
@@ -407,6 +445,8 @@ def main(argv=None) -> int:
             manual.open_camera_window()
         if args.voice:
             voice, voice_log, gemini_log = start_voice(args, session)
+            if voice is not None:
+                imu_sync = ImuSync()    # IMU は音声と同じ受信(UDP 5001)で届く
         console.start()
         print(HELP_TEXT, flush=True)
         screen = AutoScreen()
@@ -427,12 +467,26 @@ def main(argv=None) -> int:
                     if item.command is not None:
                         action = voice_control.handle(item.command, camera_ok=camera_worker is not None)
                         voice.report(item.command, action)
-                for _ in voice.pipeline.imu_samples():
-                    pass    # IMU は今は使わない
+                        if action is not None and plog is not None:
+                            plog.event("声の操作", None,
+                                       f"{item.command.source}「{item.command.text}」→ "
+                                       f"{'受け付けた' if action.accepted else '受け付けなかった'}: {action.detail}")
+                for sample in voice.pipeline.imu_samples():
+                    if imu_sync is None:
+                        continue
+                    try:
+                        item = imu_sync.add(sample)
+                        if plog is not None:
+                            plog.imu(item)
+                    except Exception as e:      # 時刻合わせの不具合で、発射機の操作を止めない
+                        log.error("IMU の時刻合わせでエラー(%s: %s)。IMU を使うのをやめます。", type(e).__name__, e)
+                        imu_sync = None
                 for _ in voice.pipeline.button_commands():
                     pass    # ボタンは操作に使わない方針(受信のログにだけ出る)
                 screen.voice_lines = voice_screen_lines(voice.pipeline.status(), voice_control, last_voice_result,
                                                         voice.status())
+                screen.voice_lines.append(imu_screen_line(
+                    imu_sync.status(time.monotonic()) if imu_sync is not None else None))
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
             if camera_worker is not None:
                 frame = camera_worker.latest_frame()
@@ -483,6 +537,12 @@ def main(argv=None) -> int:
                 video.close()
             except Exception as e:
                 log.error("録画の終了処理でエラー: %s", e)
+        if plog is not None:
+            try:
+                plog.close()
+                log.info("練習の記録: IMU %d 個、出来事 %d 件(%s)", plog.imu_count, plog.event_count, plog.dir)
+            except Exception as e:
+                log.error("練習の記録の終了処理でエラー: %s", e)
         cv2.destroyAllWindows()
         n = len(shot_log.session_shots())
         if n:
