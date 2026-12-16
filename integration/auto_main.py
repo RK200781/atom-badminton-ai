@@ -18,6 +18,7 @@
 5 キー(ローラー停止)とスペースで自動狙い・自動発射とも切れる。
     H        弾道 ドライブ(角度・強さ固定、左右だけ人に向ける)⇔ 高い弾道(ロブ)
     Z/X/C    直前の発射の結果:足りない / ちょうど / 超えた
+    (段階5)  スイングごとの関節の角度(目安)を画面と practice_logs/<セッション>/form.csv に出す。--no-form で切る
     J/K/L    直前の発射を打ち返せたか:打ち返した / 空振り / 振らなかった(自動の判定より優先。段階3)
 W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。スペース(停止)で自動狙い・自動発射とも切れる。
 
@@ -54,6 +55,7 @@ from imu_sync import ImuSync
 from practice_log import SOURCE_AUTO, SOURCE_HUMAN, PracticeLog
 from rally_result import HIT, NO_SWING, RESULT_LABELS, SWING_MISS, UNKNOWN, RallyJudge
 from coach import Coach
+from form import FormTracker
 from swing import SwingMonitor
 from session_video import SessionVideo
 from shots import ShotLog
@@ -217,6 +219,21 @@ def swing_screen_line(mon, now: float):
     if m is not None:
         text += (f"  #{m.shot_id}: 発射から {m.since_fire_sec:.2f} 秒" if m.swing is not None
                  else f"  #{m.shot_id}: スイングなし({m.reason})")
+    return (text, WHITE)
+
+
+def form_screen_line(tracker, rally=None):
+    """フォーム(段階5):最後のスイングの角度(目安)。打ち返した・空振りの両方が十分たまったら比較も 1 つ出す。"""
+    if tracker is None:
+        return ("フォーム: 使っていません", GRAY)
+    s = tracker.last
+    if s is None:
+        return ("フォーム(目安): まだスイングがありません", GRAY)
+    text = f"フォーム(目安): 最後のスイング {s.describe()}"
+    if rally is not None:
+        ready = [c for c in tracker.compare(rally.final) if c.ready]
+        if ready:
+            text += f"  {ready[0].text}"
     return (text, WHITE)
 
 
@@ -499,6 +516,9 @@ def parse_args(argv=None):
                         metavar="N", help="速度学習版:ドライブの角度のまま、強さ 1〜3 を N 発ずつ撃って"
                                           f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
     parser.add_argument("--no-swing", action="store_true", help="IMU によるスイングの検出を使わない")
+    parser.add_argument("--no-form", action="store_true", help="フォームの評価(関節の角度)を使わない")
+    parser.add_argument("--hand", choices=["right", "left"], default=config.FORM_DOMINANT_ARM,
+                        help="利き腕(フォームの肘・肩の角度に使う)")
     parser.add_argument("--no-coach", action="store_true",
                         help="Gemini Live からの声かけ(結果・補充の知らせ)を使わない(会話は残る)")
     parser.add_argument("--no-rally", action="store_true", help="打ち返せたかの判定(自動と J/K/L キー)を使わない")
@@ -534,7 +554,7 @@ def main(argv=None) -> int:
     controller.on_event = events
     if plog is not None:
         events.add(plog.event)
-    imu_sync = swing_mon = rally = coach = None
+    imu_sync = swing_mon = rally = coach = form = None
     console = ConsoleInput()
     voice = voice_log = gemini_log = None
     voice_control = VoiceControl(launcher, controller)
@@ -555,6 +575,10 @@ def main(argv=None) -> int:
         if camera_worker is not None:
             camera_worker.start()
             manual.open_camera_window()
+            camera_worker.form_hand = args.hand
+            camera_worker.form_enabled = not args.no_form
+            if not args.no_form:
+                form = FormTracker(camera_worker.form_frames)
         if not args.no_rally:
             if camera_worker is not None:
                 rally = RallyJudge(camera_worker.shuttle_track, camera_worker.person_track, camera_worker.width)
@@ -613,6 +637,11 @@ def main(argv=None) -> int:
                                 plog.event("スイング", None, ev.describe(), ev.peak_t)
                             for m in matches:
                                 plog.event("発射とスイング", m.shot_id, m.describe(), m.fire_t)
+                        if form is not None:
+                            for ev in swings:
+                                form.add_swing(ev)
+                            for m in matches:
+                                form.add_match(m)
                         for m in matches:
                             log.info("%s", m.describe())
                             if rally is not None:
@@ -629,6 +658,17 @@ def main(argv=None) -> int:
                 screen.voice_lines.append(swing_screen_line(swing_mon, time.monotonic()))
                 screen.voice_lines.append(rally_screen_line(rally))
                 screen.voice_lines.append(coach_screen_line(coach))
+                screen.voice_lines.append(form_screen_line(form, rally))
+            if form is not None:
+                try:
+                    for summary in form.poll(time.monotonic()):
+                        sid = form.shot_of(summary)
+                        log.info("フォーム(目安)%s: %s", "" if sid is None else f" #{sid}", summary.describe())
+                        if plog is not None:
+                            plog.form(sid, summary)
+                except Exception as e:      # フォームの不具合で、発射機の操作を止めない
+                    log.error("フォームの評価でエラー(%s: %s)。フォームの評価をやめます。", type(e).__name__, e)
+                    form = None
             if rally is not None:
                 try:
                     for r in rally.poll(time.monotonic()):
