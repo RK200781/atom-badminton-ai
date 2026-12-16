@@ -407,6 +407,47 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertEqual(len(people), 4 // config.POSE_INFERENCE_INTERVAL)
         self.assertEqual(worker.width, 1280)
 
+    def test_form_frames_from_world_landmarks(self):
+        """段階5:3 次元の骨格から関節の角度を出し、撮った時刻で残す。無ければ残さない。--no-form なら出さない。"""
+        from form import ELBOW
+        from test_form import body
+
+        class WorldPose(FakePoseDetector):
+            def detect(self, frame, timestamp_ms):
+                self.last_world_landmarks = body(120.0)
+                return super().detect(frame, timestamp_ms)
+
+        worker = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), WorldPose())
+        for i in range(4):
+            worker.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        frames = worker.form_frames(0.0, 100.0)
+        self.assertEqual(len(frames), 4 // config.POSE_INFERENCE_INTERVAL)
+        self.assertAlmostEqual(frames[0].angles[ELBOW], 120.0, places=3)
+        plain = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), FakePoseDetector())
+        for i in range(config.POSE_INFERENCE_INTERVAL):
+            plain.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        self.assertGreater(plain._pose_calls, 0)
+        self.assertEqual(plain.form_frames(0.0, 100.0), [])
+        off = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), WorldPose())
+        off.form_enabled = False
+        for i in range(config.POSE_INFERENCE_INTERVAL):
+            off.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        self.assertEqual(off.form_frames(0.0, 100.0), [])
+
+    def test_form_error_turns_off_only_form(self):
+        class BrokenWorld(FakePoseDetector):
+            @property
+            def last_world_landmarks(self):
+                raise RuntimeError("テスト用のエラー")
+
+        worker = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), BrokenWorld())
+        with self.assertLogs("launcher", level="ERROR"):
+            for i in range(config.POSE_INFERENCE_INTERVAL):
+                worker.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        self.assertFalse(worker.form_enabled)
+        worker.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 11.0)
+        self.assertEqual(len(worker.shuttle_track(0.0, 100.0)), config.POSE_INFERENCE_INTERVAL + 1)  # カメラの処理は続く
+
     def test_startup_stage_is_reported(self):
         import threading
         gate = threading.Event()

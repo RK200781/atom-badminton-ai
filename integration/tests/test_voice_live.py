@@ -17,6 +17,7 @@ import unittest
 import wave
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock as umock
 
 import numpy as np
 
@@ -26,8 +27,9 @@ from voice import settings  # noqa: E402
 from voice.assistant import SOURCE_GEMINI, SOURCE_WHISPER, VoiceAssistant, gemini_start_refusal  # noqa: E402
 from voice.commands import NONE, START, STOP, CommandResult, classify  # noqa: E402
 from voice.link import FALLBACK, ONLINE, LinkMonitor  # noqa: E402
-from voice.live import (ACTIVE, CONNECTED, DISCONNECTED, HEARD, IDLE, REPLY, STATE_IDLE, STATE_NO_KEY,  # noqa: E402
-                        TOOL, TOOL_START, TOOL_STOP, GeminiLive, LiveEvent, LiveStatus, ToolCall, build_live_config)
+from voice.live import (ACTIVE, CONNECTED, DISCONNECTED, HEARD, IDLE, INTERRUPTED, REPLY, STATE_IDLE,  # noqa: E402
+                        STATE_NO_KEY, TURN_DONE,
+                        TOOL, TOOL_MENU, TOOL_START, TOOL_STOP, GeminiLive, LiveEvent, LiveStatus, ToolCall, build_live_config)
 from voice.llm import GeminiConfig, load_gemini_config  # noqa: E402
 from voice.player import AudioPlayer, make_beeps, resample  # noqa: E402
 from voice.records import EVENT_COLUMNS, EventLog, read_rows  # noqa: E402
@@ -201,9 +203,17 @@ class FakeSession:
         self.inbox = queue.Queue()      # テストから入れるメッセージ。Exception を入れると切れる
         self.audio = []
         self.tool_responses = []
+        self.client_content = []
+        self.texts = []
 
     async def send_realtime_input(self, audio=None, **kw):
-        self.audio.append(audio)
+        if audio is not None:
+            self.audio.append(audio)
+        if "text" in kw:
+            self.texts.append(kw["text"])
+
+    async def send_client_content(self, turns=None, turn_complete=False):
+        self.client_content.append((turns, turn_complete))
 
     async def send_tool_response(self, function_responses):
         self.tool_responses.extend(function_responses)
@@ -286,12 +296,53 @@ class GeminiLiveTest(unittest.TestCase):
     def test_config(self):
         c = build_live_config()
         names = [f["name"] for f in c["tools"][0]["function_declarations"]]
-        self.assertEqual(names, [TOOL_START, TOOL_STOP])
+        self.assertEqual(names, [TOOL_START, TOOL_STOP, TOOL_MENU])
         self.assertEqual(c["response_modalities"], ["AUDIO"])
         self.assertIn("sliding_window", c["context_window_compression"])
         self.assertEqual(c["session_resumption"], {})
         self.assertEqual(build_live_config("H1")["session_resumption"], {"handle": "H1"})
         self.assertNotIn("speech_config", build_live_config(language="", voice=""))
+
+    def test_send_event_as_client_content(self):
+        idle = GeminiLive(GeminiConfig(api_key=KEY, live_model="test-live"), connect=FakeConnect())
+        self.assertFalse(idle.connected)
+        self.assertFalse(idle.send_event("[システム通知] x"))        # つながっていなければ送らない(後からも送らない)
+        live = self.make()
+        self.wait_event(live, CONNECTED)
+        self.assertTrue(live.connected)
+        self.assertTrue(live.send_event("[システム通知] 結果=打ち返し成功"))
+        s = self.connect.sessions[-1]
+        self.assertTrue(wait_for(lambda: s.client_content))
+        turns, complete = s.client_content[0]
+        self.assertEqual(turns, [{"role": "user", "parts": [{"text": "[システム通知] 結果=打ち返し成功"}]}])
+        self.assertTrue(complete)
+        self.assertEqual(s.texts, [])
+        self.assertFalse(live.speaking)
+
+    def test_menu_tool_args_and_context_only_event(self):
+        """段階6:propose_menu の引数を受け取る。集計は返事をさせずに材料として送る(turn_complete=False)。"""
+        live = self.make()
+        self.wait_event(live, CONNECTED)
+        s = self.connect.sessions[-1]
+        self.assertTrue(live.send_event("[システム通知] 練習の集計 発射=3", reply=False))
+        self.assertTrue(wait_for(lambda: s.client_content))
+        self.assertFalse(s.client_content[0][1])
+        args = {"sets": [{"arc": "drive", "shots": 10, "interval_sec": 7, "rest_sec": 60}]}
+        s.inbox.put(msg(tool_call=SimpleNamespace(function_calls=[SimpleNamespace(id="m1", name=TOOL_MENU,
+                                                                                  args=args)])))
+        call = self.wait_event(live, TOOL).call
+        self.assertEqual((call.kind, call.args), ("menu", args))
+        names = [f["name"] for f in build_live_config()["tools"][0]["function_declarations"]]
+        self.assertIn(TOOL_MENU, names)
+
+    def test_send_event_realtime_method(self):
+        live = self.make()
+        self.wait_event(live, CONNECTED)
+        with umock.patch.object(settings, "GEMINI_NOTICE_METHOD", "realtime"):
+            self.assertTrue(live.send_event("[システム通知] y"))
+        s = self.connect.sessions[-1]
+        self.assertTrue(wait_for(lambda: s.texts))
+        self.assertEqual(s.texts, ["[システム通知] y"])
 
     def test_no_key_does_nothing(self):
         live = GeminiLive(GeminiConfig(api_key=""), connect=FakeConnect())
@@ -444,9 +495,18 @@ class FakeLive:
         self.reconnects = []
         self.started = False
         self.sending = False
+        self.connected = True
+        self.speaking = False
+        self.events_sent = []
 
     def start(self):
         self.started = True
+
+    def send_event(self, text, reply=True):
+        if not self.connected:
+            return False
+        self.events_sent.append(text)
+        return True
 
     def stop(self):
         pass
@@ -529,6 +589,151 @@ class VoiceAssistantTest(unittest.TestCase):
         self.assertEqual(a.poll(), [])
         self.assertEqual(a.mode, ONLINE)
 
+    # ---- 段階4:装置からの知らせ ----
+
+    def test_notice_only_start_is_refused(self):
+        """知らせだけで start_launcher が来ても始めない(選手の声を聞き取っていない)。"""
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.pipeline.voice_time = 49.5          # マイクには音があった(打球音など)が、言葉は聞き取れていない
+        self.assertTrue(a.send_notice("[システム通知] 結果=打ち返し成功", self.now))
+        self.assertEqual(self.live.events_sent, ["[システム通知] 結果=打ち返し成功"])
+        self.event(TOOL, call=ToolCall("n1", TOOL_START, "start", self.now, 1))
+        self.assertEqual(a.poll(), [])
+        cid, accepted, detail = self.live.results[-1]
+        self.assertFalse(accepted)
+        self.assertIn("知らせへの返事の途中", detail)
+
+    def test_start_during_notice_reply_refused_even_after_heard(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.pipeline.voice_time = 49.5
+        self.event(HEARD, text="始めて")
+        a.poll()
+        a.send_notice("[システム通知] 結果=空振り", self.now)
+        self.event(TOOL, call=ToolCall("n2", TOOL_START, "start", self.now, 1))
+        self.assertEqual(a.poll(), [])
+        self.assertFalse(self.live.results[-1][1])
+
+    def test_start_after_player_speech_accepted(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        a.send_notice("[システム通知] 結果=打ち返し成功", self.now)
+        self.event(REPLY)
+        self.event(TURN_DONE)
+        a.poll()
+        self.now = 52.0
+        [item] = self.start_call(a, 51.6, "s9")
+        self.assertEqual(item.command.command.kind, START)
+
+    def test_start_needs_recent_heard_text(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.event(HEARD, text="始めて")
+        a.poll()
+        self.now = 50.0 + settings.GEMINI_START_HEARD_SEC + 1.0
+        self.pipeline.voice_time = self.now - 0.5
+        self.event(TOOL, call=ToolCall("s3", TOOL_START, "start", self.now, 1))
+        self.assertEqual(a.poll(), [])
+        self.assertIn("聞き取っていない", self.live.results[-1][2])
+
+    def test_stop_always_accepted_during_notice(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        a.send_notice("[システム通知] シャトル切れ=補充が必要", self.now)
+        self.event(TOOL, call=ToolCall("t1", TOOL_STOP, "stop", self.now, 1))
+        [item] = a.poll()
+        self.assertEqual(item.command.command.kind, STOP)
+
+    def test_notice_latency_kept_apart_from_reply_latency(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        a.send_notice("[システム通知] 結果=打ち返し成功", self.now)
+        self.now = 51.2
+        self.event(REPLY)
+        self.event(REPLY, text="ナイス!")
+        self.event(TURN_DONE)
+        a.poll()
+        self.assertAlmostEqual(a.status().last_notice_latency, 1.2)
+        self.assertEqual(len(a.notice_latencies), 1)
+        self.assertAlmostEqual(a.notice_latencies[0], 1.2)
+        self.assertEqual(list(a.monitor.latencies), [])     # 選手への返事の秒数には混ぜない
+
+    def test_interruptions_counted(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.event(REPLY)
+        self.event(INTERRUPTED)              # 言葉は聞き取れていない → 物音で止まった
+        a.poll()
+        self.now = 60.0
+        self.event(HEARD, text="ちょっと待って")
+        self.event(REPLY)
+        self.event(INTERRUPTED)
+        a.poll()
+        st = a.status()
+        self.assertEqual((st.interruptions, st.noise_interruptions), (2, 1))
+
+    def test_can_notify(self):
+        a = self.make()
+        self.assertFalse(a.can_notify(0.0))          # まだつながっていない
+        self.connect(a)
+        self.now = 50.0
+        self.pipeline.voice_time = 49.8
+        self.assertFalse(a.can_notify(self.now, 1.0))     # 選手が話し終わった直後
+        self.pipeline.voice_time = 40.0
+        self.assertTrue(a.can_notify(self.now, 1.0))
+        self.live.speaking = True
+        self.assertFalse(a.can_notify(self.now, 1.0))     # Gemini が話している
+        self.live.speaking = False
+        a.send_notice("[システム通知] x", self.now)
+        self.assertFalse(a.can_notify(self.now, 1.0))     # 知らせへの返事を待っている
+        self.event(TURN_DONE)
+        a.poll()
+        self.assertTrue(a.can_notify(self.now, 1.0))
+        self.live.connected = False
+        self.assertFalse(a.send_notice("[システム通知] y", self.now))
+        self.assertFalse(a.can_notify(self.now, 1.0))
+
+    def test_menu_call_goes_to_main_loop_not_launcher(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        c = ToolCall("m1", TOOL_MENU, "menu", self.now, 1, {"sets": []})
+        self.event(TOOL, call=c)
+        [item] = a.poll()
+        self.assertIs(item.menu_call, c)
+        self.assertIsNone(item.command)                      # 発射機の指示にはならない
+        self.assertEqual(self.live.results, [])              # 結果は検査してから返す
+        self.assertTrue(a.answer_tool(c, False, "範囲の外"))
+        self.assertEqual(self.live.results[-1], ("m1", False, "範囲の外"))
+
+    def test_tagged_notice_reply_kept(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.assertTrue(a.send_notice("[システム通知] 練習の集計 発射=3", self.now, reply=False))
+        self.assertTrue(a.can_notify(self.now, 0.0))          # 材料だけなら、返事を待たない
+        a.send_notice("[システム通知] 練習の終わり", self.now, tag="アドバイス")
+        self.event(REPLY)
+        self.event(REPLY, text="よく振れていました。")
+        self.event(TURN_DONE)
+        a.poll()
+        self.assertEqual(a.take_notice_replies(), [("アドバイス", "よく振れていました。")])
+        self.assertEqual(a.take_notice_replies(), [])
+
+    def test_no_gemini_no_notice(self):
+        a = self.make(has_key=False)
+        self.assertFalse(a.can_notify(0.0))
+        self.assertFalse(a.send_notice("[システム通知] x", 0.0))
+        self.assertEqual(self.live.events_sent, [])
+
     def test_online_start_left_to_gemini_but_stop_always_whisper(self):
         a = self.make()
         self.connect(a)
@@ -571,8 +776,10 @@ class VoiceAssistantTest(unittest.TestCase):
         a.report(cmd, SimpleNamespace(accepted=False, detail="カメラが使えないので、自動で狙えない"))
         self.assertEqual(self.live.results, [("c1", False, "カメラが使えないので、自動で狙えない")])
 
-    def start_call(self, a, voice_time, cid="s1"):
+    def start_call(self, a, voice_time, cid="s1", heard="始めて"):
         self.pipeline.voice_time = voice_time
+        if heard:
+            self.event(HEARD, text=heard)
         self.event(TOOL, call=ToolCall(cid, TOOL_START, "start", self.now, 1))
         return a.poll()
 
