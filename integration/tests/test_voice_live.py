@@ -29,7 +29,7 @@ from voice.commands import NONE, START, STOP, CommandResult, classify  # noqa: E
 from voice.link import FALLBACK, ONLINE, LinkMonitor  # noqa: E402
 from voice.live import (ACTIVE, CONNECTED, DISCONNECTED, HEARD, IDLE, INTERRUPTED, REPLY, STATE_IDLE,  # noqa: E402
                         STATE_NO_KEY, TURN_DONE,
-                        TOOL, TOOL_START, TOOL_STOP, GeminiLive, LiveEvent, LiveStatus, ToolCall, build_live_config)
+                        TOOL, TOOL_MENU, TOOL_START, TOOL_STOP, GeminiLive, LiveEvent, LiveStatus, ToolCall, build_live_config)
 from voice.llm import GeminiConfig, load_gemini_config  # noqa: E402
 from voice.player import AudioPlayer, make_beeps, resample  # noqa: E402
 from voice.records import EVENT_COLUMNS, EventLog, read_rows  # noqa: E402
@@ -296,7 +296,7 @@ class GeminiLiveTest(unittest.TestCase):
     def test_config(self):
         c = build_live_config()
         names = [f["name"] for f in c["tools"][0]["function_declarations"]]
-        self.assertEqual(names, [TOOL_START, TOOL_STOP])
+        self.assertEqual(names, [TOOL_START, TOOL_STOP, TOOL_MENU])
         self.assertEqual(c["response_modalities"], ["AUDIO"])
         self.assertIn("sliding_window", c["context_window_compression"])
         self.assertEqual(c["session_resumption"], {})
@@ -318,6 +318,22 @@ class GeminiLiveTest(unittest.TestCase):
         self.assertTrue(complete)
         self.assertEqual(s.texts, [])
         self.assertFalse(live.speaking)
+
+    def test_menu_tool_args_and_context_only_event(self):
+        """段階6:propose_menu の引数を受け取る。集計は返事をさせずに材料として送る(turn_complete=False)。"""
+        live = self.make()
+        self.wait_event(live, CONNECTED)
+        s = self.connect.sessions[-1]
+        self.assertTrue(live.send_event("[システム通知] 練習の集計 発射=3", reply=False))
+        self.assertTrue(wait_for(lambda: s.client_content))
+        self.assertFalse(s.client_content[0][1])
+        args = {"sets": [{"arc": "drive", "shots": 10, "interval_sec": 7, "rest_sec": 60}]}
+        s.inbox.put(msg(tool_call=SimpleNamespace(function_calls=[SimpleNamespace(id="m1", name=TOOL_MENU,
+                                                                                  args=args)])))
+        call = self.wait_event(live, TOOL).call
+        self.assertEqual((call.kind, call.args), ("menu", args))
+        names = [f["name"] for f in build_live_config()["tools"][0]["function_declarations"]]
+        self.assertIn(TOOL_MENU, names)
 
     def test_send_event_realtime_method(self):
         live = self.make()
@@ -486,7 +502,7 @@ class FakeLive:
     def start(self):
         self.started = True
 
-    def send_event(self, text):
+    def send_event(self, text, reply=True):
         if not self.connected:
             return False
         self.events_sent.append(text)
@@ -684,6 +700,33 @@ class VoiceAssistantTest(unittest.TestCase):
         self.live.connected = False
         self.assertFalse(a.send_notice("[システム通知] y", self.now))
         self.assertFalse(a.can_notify(self.now, 1.0))
+
+    def test_menu_call_goes_to_main_loop_not_launcher(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        c = ToolCall("m1", TOOL_MENU, "menu", self.now, 1, {"sets": []})
+        self.event(TOOL, call=c)
+        [item] = a.poll()
+        self.assertIs(item.menu_call, c)
+        self.assertIsNone(item.command)                      # 発射機の指示にはならない
+        self.assertEqual(self.live.results, [])              # 結果は検査してから返す
+        self.assertTrue(a.answer_tool(c, False, "範囲の外"))
+        self.assertEqual(self.live.results[-1], ("m1", False, "範囲の外"))
+
+    def test_tagged_notice_reply_kept(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.assertTrue(a.send_notice("[システム通知] 練習の集計 発射=3", self.now, reply=False))
+        self.assertTrue(a.can_notify(self.now, 0.0))          # 材料だけなら、返事を待たない
+        a.send_notice("[システム通知] 練習の終わり", self.now, tag="アドバイス")
+        self.event(REPLY)
+        self.event(REPLY, text="よく振れていました。")
+        self.event(TURN_DONE)
+        a.poll()
+        self.assertEqual(a.take_notice_replies(), [("アドバイス", "よく振れていました。")])
+        self.assertEqual(a.take_notice_replies(), [])
 
     def test_no_gemini_no_notice(self):
         a = self.make(has_key=False)

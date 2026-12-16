@@ -573,6 +573,28 @@ class AutoControllerTest(unittest.TestCase):
         self.step(n=int(config.AUTO_FIRE_INTERVAL_SEC / 0.05) + 2)
         self.assertEqual(self.launcher.fires, 2)
 
+    def test_menu_interval_only_lengthens(self):
+        """練習メニュー(段階6)の間隔:長くはできるが、AUTO_FIRE_INTERVAL_SEC より短くはできない。"""
+        self.ctl.menu_interval_sec = 1.0
+        self.assertEqual(self.ctl.fire_interval_sec(), config.AUTO_FIRE_INTERVAL_SEC)
+        self.ctl.menu_interval_sec = config.AUTO_FIRE_INTERVAL_SEC + 3
+        self.assertEqual(self.ctl.fire_interval_sec(), config.AUTO_FIRE_INTERVAL_SEC + 3)
+        self.ctl.toggle_aim()
+        self.ctl.toggle_fire()
+        self.step(n=40)
+        self.assertEqual(self.launcher.fires, 1)
+        self.step(n=int(config.AUTO_FIRE_INTERVAL_SEC / 0.05) + 2)
+        self.assertEqual(self.launcher.fires, 1)                 # ふつうの間隔では、まだ撃たない
+        self.step(n=int(3 / 0.05) + 2)
+        self.assertEqual(self.launcher.fires, 2)
+
+    def test_set_arc(self):
+        self.assertTrue(self.ctl.set_arc(ballistics.ARC_HIGH))
+        self.assertEqual(self.ctl.arc, ballistics.ARC_HIGH)
+        self.assertFalse(self.ctl.set_arc(ballistics.ARC_HIGH))
+        self.assertFalse(self.ctl.set_arc("bad"))
+        self.assertFalse(self.ctl.fire_enabled)                  # 弾道を変えても撃ち始めない
+
     def test_auto_fire_ignores_distance(self):
         """距離では撃つ・撃たないを決めない:近すぎても遠すぎても、止まっていれば撃つ。"""
         for arc in (ballistics.ARC_LOW, ballistics.ARC_HIGH):
