@@ -18,6 +18,7 @@
 5 キー(ローラー停止)とスペースで自動狙い・自動発射とも切れる。
     H        弾道 ドライブ(角度・強さ固定、左右だけ人に向ける)⇔ 高い弾道(ロブ)
     Z/X/C    直前の発射の結果:足りない / ちょうど / 超えた
+    J/K/L    直前の発射を打ち返せたか:打ち返した / 空振り / 振らなかった(自動の判定より優先。段階3)
 W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。スペース(停止)で自動狙い・自動発射とも切れる。
 
 発射の結果は自動で判定する:受け手が飛んできたシャトルを取りに行くと、撃った時の立ち位置から
@@ -50,7 +51,8 @@ from ballistics import ARC_LABELS
 from camera import CameraError
 from feedback import HELP_TEXT
 from imu_sync import ImuSync
-from practice_log import PracticeLog
+from practice_log import SOURCE_AUTO, SOURCE_HUMAN, PracticeLog
+from rally_result import HIT, NO_SWING, RESULT_LABELS, SWING_MISS, UNKNOWN, RallyJudge
 from swing import SwingMonitor
 from session_video import SessionVideo
 from shots import ShotLog
@@ -211,6 +213,46 @@ def swing_screen_line(mon, now: float):
         text += (f"  #{m.shot_id}: 発射から {m.since_fire_sec:.2f} 秒" if m.swing is not None
                  else f"  #{m.shot_id}: スイングなし({m.reason})")
     return (text, WHITE)
+
+
+RALLY_KEYS = {"j": HIT, "k": SWING_MISS, "l": NO_SWING}
+
+
+def rally_screen_line(judge):
+    """打ち返せたかの判定(段階3):直前の判定と、これまでの数。"""
+    if judge is None:
+        return ("打ち返し: 使っていません", GRAY)
+    c = judge.counts()
+    total = (f"打ち返し {c[HIT]}・空振り {c[SWING_MISS]}・振らず {c[NO_SWING]}・不明 {c[UNKNOWN]}"
+             "  [J 打ち返した / K 空振り / L 振らなかった]")
+    sid = judge.latest_shot()
+    if sid is None:
+        return (f"打ち返し: まだ発射していません  {total}", GRAY)
+    final = judge.final(sid)
+    if final is None:
+        return (f"打ち返し: #{sid} 判定中  {total}", GRAY)
+    who = "人" if sid in judge.human else "自動"
+    color = GREEN if final == HIT else (YELLOW if final == UNKNOWN else WHITE)
+    return (f"打ち返し: #{sid} {RESULT_LABELS[final]}({who})  {total}", color)
+
+
+def handle_rally_key(judge, key: int, plog=None) -> bool:
+    """J/K/L なら、直前の発射に人の判定を付けて True。"""
+    if judge is None or key < 0 or key == 255:
+        return False
+    result = RALLY_KEYS.get(chr(key & 0xFF).lower())
+    if result is None:
+        return False
+    sid = judge.latest_shot()
+    if sid is None:
+        log.warning("まだ発射していないので、打ち返せたかは入力できません。")
+        return True
+    judge.set_human(sid, result)
+    log.info("#%d: 打ち返せたか =「%s」(人の入力。自動の判定より優先)", sid, RESULT_LABELS[result])
+    if plog is not None:
+        plog.rally(sid, result, SOURCE_HUMAN, "キーで入力")
+        plog.event("打ち返し判定", sid, f"人: {RESULT_LABELS[result]}")
+    return True
 
 
 class EventFanout:
@@ -428,6 +470,7 @@ def parse_args(argv=None):
                         metavar="N", help="速度学習版:ドライブの角度のまま、強さ 1〜3 を N 発ずつ撃って"
                                           f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
     parser.add_argument("--no-swing", action="store_true", help="IMU によるスイングの検出を使わない")
+    parser.add_argument("--no-rally", action="store_true", help="打ち返せたかの判定(自動と J/K/L キー)を使わない")
     parser.add_argument("--no-practice-log", action="store_true",
                         help="練習の記録(IMU と出来事。practice_logs/)を書かない")
     parser.add_argument("--practice-dir", type=Path, default=config.PRACTICE_LOG_DIR,
@@ -460,7 +503,7 @@ def main(argv=None) -> int:
     controller.on_event = events
     if plog is not None:
         events.add(plog.event)
-    imu_sync = swing_mon = None
+    imu_sync = swing_mon = rally = None
     console = ConsoleInput()
     voice = voice_log = gemini_log = None
     voice_control = VoiceControl(launcher, controller)
@@ -480,6 +523,12 @@ def main(argv=None) -> int:
         launcher.start()
         if camera_worker is not None:
             camera_worker.start()
+        if not args.no_rally:
+            if camera_worker is not None:
+                rally = RallyJudge(camera_worker.shuttle_track, camera_worker.person_track, camera_worker.width)
+            else:
+                rally = RallyJudge(lambda a, b: [], lambda a, b: [], 1.0)
+            events.add(rally.on_event)
             manual.open_camera_window()
         if args.voice:
             voice, voice_log, gemini_log = start_voice(args, session)
@@ -532,6 +581,8 @@ def main(argv=None) -> int:
                                 plog.event("発射とスイング", m.shot_id, m.describe(), m.fire_t)
                         for m in matches:
                             log.info("%s", m.describe())
+                            if rally is not None:
+                                rally.add_match(m, time.monotonic())
                     except Exception as e:      # スイングの検出の不具合で、発射機の操作を止めない
                         log.error("スイングの検出でエラー(%s: %s)。スイングの検出をやめます。", type(e).__name__, e)
                         swing_mon = None
@@ -542,12 +593,25 @@ def main(argv=None) -> int:
                 screen.voice_lines.append(imu_screen_line(
                     imu_sync.status(time.monotonic()) if imu_sync is not None else None))
                 screen.voice_lines.append(swing_screen_line(swing_mon, time.monotonic()))
+                screen.voice_lines.append(rally_screen_line(rally))
+            if rally is not None:
+                try:
+                    for r in rally.poll(time.monotonic()):
+                        log.info("打ち返せたか(自動): %s。%s", r.describe(), r.evidence.describe())
+                        if plog is not None:
+                            plog.rally(r.shot_id, r.result, SOURCE_AUTO, r.reason, r.evidence)
+                            plog.event("打ち返し判定", r.shot_id, f"自動: {r.label}({r.reason})")
+                except Exception as e:      # 判定の不具合で、発射機の操作を止めない
+                    log.error("打ち返せたかの判定でエラー(%s: %s)。判定をやめます。", type(e).__name__, e)
+                    rally = None
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
             if camera_worker is not None:
                 frame = camera_worker.latest_frame()
                 cv2.imshow(config.CAMERA_WINDOW_NAME,
                            draw_auto_overlay(frame, screen.auto) if frame is not None else manual.WAITING_FRAME)
             key = cv2.waitKey(config.UI_REFRESH_MS)
+            if handle_rally_key(rally, key, plog):
+                continue
             if handle_auto_key(controller, launcher, key) == manual.QUIT:
                 break
             if cv2.getWindowProperty(config.WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:

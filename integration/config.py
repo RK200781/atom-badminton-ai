@@ -384,3 +384,28 @@ SWING_MATCH_MAX_SEC = 2.0
 SWING_MATCH_SETTLE_SEC = 0.5
 # swing_check.py:人の正解と検出をこの秒数以内なら同じスイングとみなす(仮の値)
 SWING_TRUTH_TOLERANCE_SEC = 0.15
+
+
+# ============================================================
+# 打ち返せたかの自動判定(段階3。rally_result.py、rally_check.py)
+# ============================================================
+
+# 判定に使うシャトルの点:スイングのピークの前 RALLY_PRE_SEC 〜 後 RALLY_POST_SEC。ピークの前後 RALLY_GAP_SEC は使わない
+# (当たった瞬間はラケットと重なって枠が乱れる)。**すべて仮の値**
+RALLY_PRE_SEC = 0.4
+RALLY_POST_SEC = 0.6
+RALLY_GAP_SEC = 0.03
+RALLY_MIN_POINTS = 4            # 前・後それぞれ、これだけの点がなければ「判定できない」
+RALLY_MIN_CONFIDENCE = 0.3      # これ未満のシャトルの検出は使わない
+# 動きの向きは画像の中の量だけで見る(距離 Z は実際の約 1/3 に出る問題が残っているので使わない)。
+# 枠の大きさの変化の速さ d(ln 幅)/dt [1/秒]:負 = 遠ざかる(小さくなる)、正 = 近づく(大きくなる)
+RALLY_SIZE_SLOPE = 0.5
+# 人(両肩の中点)との画像の中の距離の変化の速さ [画像の幅の割合/秒]:正 = 人から離れていく
+RALLY_PERSON_SLOPE = 0.1
+# 外れた点を除く:直線から、ln 幅でこれ以上、または位置で画像の幅のこの割合以上離れた点
+RALLY_OUTLIER_LOG_SIZE = 0.35
+RALLY_OUTLIER_POS = 0.08
+# カメラの処理の遅れを待ってから判定する秒数
+RALLY_SETTLE_SEC = 0.2
+# カメラのシャトル・人の点をためておく秒数
+CAMERA_TRACK_SEC = 10.0
