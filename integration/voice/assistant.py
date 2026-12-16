@@ -1,0 +1,243 @@
+# -*- coding: utf-8 -*-
+"""声の操作をまとめたもの:Whisper(VoicePipeline)+ Gemini Live + 切り替え(LinkMonitor)+ VOICEVOX + スピーカー。
+
+方針(2026-12-09):
+    ・基本は Gemini Live で会話する。発射機の「スタート」は Gemini(start_launcher)に任せる
+    ・「ストップ」は Whisper が常に聞いている(Gemini とは別に。回線が切れた瞬間でも止められるように)
+    ・回線が悪いとき(LinkMonitor が FALLBACK)は、Whisper で「スタート」「ストップ」だけ使える(会話の代わりはしない)
+    ・切り替わったとき・戻ったときは VOICEVOX で知らせる
+    ・Gemini の API キーがない・--no-gemini-live のときは、今までどおり Whisper のスタート・ストップだけ
+
+発射機のコードは import しない。メインループ(auto_main.py)で次のように使う:
+
+    for item in assistant.poll():
+        if item.whisper is not None: 記録する
+        if item.command is not None:
+            action = voice_control.handle(item.command, camera_ok)    # VoiceResult と同じ形
+            assistant.report(item.command, action)                   # Gemini の指示なら結果を返す
+"""
+
+import logging
+import time
+from dataclasses import dataclass
+
+from . import settings
+from .commands import START, STOP, CommandResult
+from .link import FALLBACK, MODE_LABELS, ONLINE, LinkMonitor
+from .live import CONNECTED, DISCONNECTED, HEARD, INTERRUPTED, REPLY, TOOL, TURN_DONE, LiveStatus
+
+log = logging.getLogger("voice.assistant")
+
+SOURCE_WHISPER = "Whisper"
+SOURCE_GEMINI = "Gemini"
+METHOD_GEMINI = "Gemini"
+
+
+@dataclass
+class VoiceCommand:
+    """発射機への指示(voice_control.VoiceControl.handle に渡す。VoiceResult と同じ名前の項目を持つ)。"""
+    command: CommandResult
+    text: str
+    latency_sec: float          # 話し終わりから指示が出るまで(Gemini は、最後に声があった時刻から)
+    source: str                 # SOURCE_WHISPER / SOURCE_GEMINI
+    call: object = None         # Gemini の関数の呼び出し(live.ToolCall)
+    dropped_reason: str = ""
+
+    @property
+    def dropped(self) -> bool:
+        return False
+
+
+@dataclass
+class VoiceItem:
+    whisper: object = None      # VoiceResult(Whisper の結果。記録用)
+    command: VoiceCommand = None
+    note: str = ""              # 指示にしなかった理由など(画面用)
+
+
+@dataclass
+class AssistantStatus:
+    mode: str                   # ONLINE / FALLBACK
+    mode_label: str
+    reason: str
+    live: LiveStatus = None     # Gemini Live を使わないときは None
+    last_heard: str = ""        # Gemini が聞き取った最後の文
+    last_reply: str = ""        # Gemini の最後の返事(文字起こし)
+    last_reply_latency: float = None
+    tts_error: str = ""
+    player_error: str = ""
+    last_note: str = ""
+
+
+class VoiceAssistant:
+    def __init__(self, pipeline, live=None, monitor: LinkMonitor = None, announcer=None, player=None,
+                 event_log=None, clock=time.monotonic):
+        self.pipeline = pipeline
+        self.live = live
+        self.monitor = monitor or LinkMonitor()
+        self.announcer = announcer
+        self.player = player
+        self.event_log = event_log
+        self._clock = clock
+        self._heard = ""            # 今の会話の、聞き取った文(少しずつ届くのをつなげる)
+        self._reply = ""
+        self.last_heard = self.last_reply = self.last_note = ""
+
+    @property
+    def uses_gemini(self) -> bool:
+        return self.live is not None and self.live.cfg.has_key
+
+    @property
+    def mode(self) -> str:
+        return self.monitor.mode if self.uses_gemini else FALLBACK
+
+    def start(self) -> None:
+        """受信ポートが開けなければ例外(OSError)。Gemini・VOICEVOX・スピーカーは使えなくても例外にしない。"""
+        self.pipeline.start()
+        if self.player is not None:
+            self.player.start()
+        if self.uses_gemini:
+            self.live.start()
+            self.monitor.start(self._clock())
+            if self.announcer is not None:
+                self.announcer.prepare([settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT])
+
+    def stop(self) -> None:
+        if self.live is not None:
+            self.live.stop()
+        self.pipeline.stop()
+        if self.player is not None:
+            self.player.stop()
+
+    # ---- メインループ ----
+
+    def poll(self):
+        items = []
+        changes = []
+        measured = self.monitor.latency_count
+        if self.uses_gemini:
+            for ev in self.live.events():
+                change, item = self._on_live_event(ev)
+                if change is not None:
+                    changes.append(change)
+                if item is not None:
+                    items.append(item)
+        for r in self.pipeline.results():
+            items.append(self._on_whisper(r))
+        if self.uses_gemini:
+            changes.extend(self.monitor.tick(self._clock()))
+        for c in changes:
+            self._apply(c)
+        if self.monitor.latency_count != measured:
+            lat = self.monitor.last_reply_latency
+            self._log("返事まで", f"話し終わりから返事が届き始めるまで {lat:.2f} 秒", latency=lat)
+        return items
+
+    def report(self, cmd: VoiceCommand, action) -> None:
+        """VoiceControl が指示を処理した結果。Gemini の指示なら、結果を Gemini に返す。"""
+        if action is not None and self.event_log is not None:
+            self.event_log.write("発射機", f"{cmd.source}「{cmd.text}」→ "
+                                 f"{'受け付けた' if action.accepted else '受け付けなかった'}:{action.detail}")
+        if cmd.source != SOURCE_GEMINI or cmd.call is None or self.live is None:
+            return
+        if action is None:
+            self.live.send_tool_result(cmd.call, False, "その指示は使えません")
+        else:
+            self.live.send_tool_result(cmd.call, action.accepted, action.detail)
+
+    def status(self) -> AssistantStatus:
+        if not self.uses_gemini:
+            reason = "Gemini Live を使っていません(キーなし、または --no-gemini-live)"
+        else:
+            reason = self.monitor.reason
+        return AssistantStatus(
+            mode=self.mode, mode_label=MODE_LABELS[self.mode], reason=reason,
+            live=self.live.status() if self.uses_gemini else None,
+            last_heard=self.last_heard, last_reply=self.last_reply,
+            last_reply_latency=self.monitor.last_reply_latency,
+            tts_error=getattr(self.announcer, "error", "") if self.announcer is not None else "",
+            player_error=getattr(self.player, "error", "") if self.player is not None else "",
+            last_note=self.last_note)
+
+    # ---- 内部 ----
+
+    def _on_live_event(self, ev):
+        m = self.monitor
+        if ev.kind == CONNECTED:
+            self._log("接続", "Gemini Live につながりました")
+            return m.on_connected(ev.time), None
+        if ev.kind == DISCONNECTED:
+            self._log("切断", ("予定どおり(すぐつなぎ直す):" if ev.planned else "") + ev.text)
+            return m.on_disconnected(ev.time, ev.text, ev.planned), None
+        if ev.kind == HEARD:
+            m.on_activity(ev.time)
+            self._heard += ev.text
+            return None, None
+        if ev.kind == REPLY:
+            m.on_activity(ev.time, reply=not ev.text)   # 声が届き始めた(文字起こしは数えない)
+            self._reply += ev.text
+            return None, None
+        if ev.kind in (TURN_DONE, INTERRUPTED):
+            self._finish_turn("(途中で止めた)" if ev.kind == INTERRUPTED else "")
+            return None, None
+        if ev.kind == TOOL:
+            m.on_activity(ev.time, reply=True)
+            call = ev.call
+            if call.kind not in (START, STOP):
+                self._log("関数", f"知らない関数 {call.name}")
+                self.live.send_tool_result(call, False, "その関数はありません")
+                return None, None
+            last_voice = self.pipeline.last_voice_time()
+            latency = max(0.0, ev.time - last_voice) if last_voice is not None else 0.0
+            text = self._heard.strip() or call.name
+            cmd = VoiceCommand(command=CommandResult(call.kind, matched=call.name, method=METHOD_GEMINI),
+                               text=text, latency_sec=latency, source=SOURCE_GEMINI, call=call)
+            self._log("関数", f"{call.name}(聞き取り「{self._heard.strip()}」、声から {latency:.2f} 秒)")
+            return None, VoiceItem(command=cmd)
+        return None, None
+
+    def _on_whisper(self, r) -> VoiceItem:
+        item = VoiceItem(whisper=r)
+        if r.dropped:
+            return item
+        if self.uses_gemini and r.text:
+            u = r.utterance
+            self.monitor.on_user_speech(u.speech_end_time - u.speech_sec, u.speech_end_time, r.text)
+        kind = r.command.kind
+        if kind == STOP:
+            item.command = VoiceCommand(command=r.command, text=r.text, latency_sec=r.latency_sec,
+                                        source=SOURCE_WHISPER)
+        elif kind == START:
+            if self.mode == ONLINE:
+                item.note = "Gemini Live につながっているので、スタートは Gemini に任せます"
+                self.last_note = f"Whisper「{r.text}」: {item.note}"
+                log.info("Whisper「%s」:%s。", r.text, item.note)
+            else:
+                item.command = VoiceCommand(command=r.command, text=r.text, latency_sec=r.latency_sec,
+                                            source=SOURCE_WHISPER)
+        return item
+
+    def _apply(self, change) -> None:
+        log.warning("音声:%s ― %s", MODE_LABELS[change.mode], change.reason)
+        self._log("切り替え", f"{MODE_LABELS[change.mode]}:{change.reason}")
+        if change.reconnect and self.live is not None:
+            self.live.reconnect(change.reason)
+        if change.announce:
+            if change.mode == FALLBACK and self.player is not None:
+                self.player.clear()     # Gemini の返事の残りを止めてから知らせる
+            if self.announcer is not None:
+                self.announcer.say(change.announce)
+
+    def _finish_turn(self, suffix: str) -> None:
+        heard, reply = self._heard.strip(), self._reply.strip()
+        if heard:
+            self.last_heard = heard
+        if reply:
+            self.last_reply = reply + suffix
+        if heard or reply:
+            self._log("会話", f"聞き取り「{heard}」/ 返事「{reply}{suffix}」")
+        self._heard = self._reply = ""
+
+    def _log(self, kind: str, text: str, latency=None) -> None:
+        if self.event_log is not None:
+            self.event_log.write(kind, text, latency=latency, mode=MODE_LABELS[self.mode])

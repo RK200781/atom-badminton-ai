@@ -10,6 +10,10 @@
                    ・カメラが使えない(自動で狙えない)
                    ・話し終わってから判定までの遅れが大きすぎる(古い指示で動き出さないように)
 
+指示は Whisper の結果(VoiceResult)からも、Gemini Live の関数の呼び出し(voice/assistant.py の VoiceCommand)からも
+同じ形で届く。どちらから来たかは source(「Whisper」/「Gemini」)。どの指示を通すか(Gemini Live につながっている間は
+スタートを Gemini に任せる、など)は voice/assistant.py が決める。ここは届いた指示をそのまま処理する。
+
 StickS3 のボタン(CMD,START / CMD,STOP)は発射機の操作に使わない(表示とログだけ。2026-12-04 に決めた方針)。
 発射機の部品(launcher、auto_controller)には、ここからだけ触る。
 """
@@ -34,6 +38,7 @@ class VoiceAction:
     accepted: bool
     detail: str             # したこと、または受け付けなかった理由
     wall_time: float
+    source: str = "Whisper" # 指示の出どころ(「Whisper」/「Gemini」)
 
 
 class VoiceControl:
@@ -61,6 +66,7 @@ class VoiceControl:
             action = self._start(result, camera_ok)
         else:
             return None
+        action.source = getattr(result, "source", "Whisper")
         self.history.append(action)
         del self.history[:-5]
         return action
