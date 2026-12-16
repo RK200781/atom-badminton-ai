@@ -442,3 +442,22 @@ FORM_MIN_FRAMES = 3             # 使えた骨格がこれ未満なら「測れ�
 FORM_SETTLE_SEC = 0.3           # ピークの後、カメラの処理の遅れを待ってからまとめる秒数
 FORM_COMPARE_MIN = 10           # 打ち返した・空振りの両方がこの回数以上になるまで、比較を出さない(仮の値)
 FORM_COMPARE_MIN_DIFF_DEG = 5.0  # 中央値の差がこれ未満なら「差はない」とする(仮の値)
+
+
+# ============================================================
+# 練習メニューと練習後のアドバイス(段階6。menu.py、summary.py)
+# ============================================================
+
+# Gemini は提案するだけ。プログラムが検査し、人が選んで(N キー)、人が始める(F キー・M キー・「スタート」)
+MENU_MAX_SETS = 5
+MENU_SHOTS_MIN = 5
+MENU_SHOTS_MAX = 20
+MENU_INTERVAL_MAX_SEC = 15.0    # 発射の間隔の上限(下限は AUTO_FIRE_INTERVAL_SEC。今より短くはできない)
+MENU_REST_MIN_SEC = 30
+MENU_REST_MAX_SEC = 180
+MENU_GOAL_MAX_CHARS = 30
+MENU_PROPOSE_RETRIES = 1        # 検査に通らなかったとき、言い直させる回数
+MENU_REPLY_TIMEOUT_SEC = 20.0   # メニューを頼んでから、この秒数 propose_menu が来なければ決まりで作る(仮の値)
+# 決まりで作るときの成功率の区切り(仮の値)
+MENU_RULE_HIGH_RATE = 0.7
+MENU_RULE_LOW_RATE = 0.4

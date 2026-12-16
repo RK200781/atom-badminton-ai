@@ -60,6 +60,7 @@ class VoiceItem:
     whisper: object = None      # VoiceResult(Whisper の結果。記録用)
     command: VoiceCommand = None
     note: str = ""              # 指示にしなかった理由など(画面用)
+    menu_call: object = None    # 段階6:Gemini の propose_menu(ToolCall)。検査して answer_tool で返す
 
 
 @dataclass
@@ -121,6 +122,8 @@ class VoiceAssistant:
         self._notice_sent_t = None
         self._notice_replied = False
         self.notice_latencies = []
+        self._notice_tag = ""           # 返事を残したい知らせ(段階6のアドバイスなど)
+        self._notice_replies = []       # (tag, Gemini が話した内容の文字起こし)
         self.last_notice_latency = None
         self.interruptions = 0
         self.noise_interruptions = 0
@@ -203,15 +206,31 @@ class VoiceAssistant:
         last_voice = self.pipeline.last_voice_time()
         return last_voice is None or now - last_voice >= quiet_after_speech_sec
 
-    def send_notice(self, text: str, now: float) -> bool:
-        """装置からの知らせを送る。送れなければ False(つながっていない。後からまとめて送らない)。"""
+    def send_notice(self, text: str, now: float, tag: str = "", reply: bool = True) -> bool:
+        """装置からの知らせを送る。送れなければ False(つながっていない。後からまとめて送らない)。
+
+        tag を付けると、その知らせへの返事の文字起こしを take_notice_replies() で受け取れる。
+        reply=False なら返事をさせず、会話の材料として入れるだけ(集計の数字など)。
+        """
         if not self.uses_gemini or self.mode != ONLINE:
             return False
-        if not self.live.send_event(text):
+        if not self.live.send_event(text, reply=reply):
             return False
-        self._notice_active, self._notice_sent_t, self._notice_replied = True, now, False
-        self._log("知らせ", text)
+        self._log("知らせ" if reply else "材料", text)
+        if reply:
+            self._notice_active, self._notice_sent_t, self._notice_replied = True, now, False
+            self._notice_tag = tag
         return True
+
+    def take_notice_replies(self):
+        """tag を付けた知らせへの返事 [(tag, 文字起こし)]。"""
+        items, self._notice_replies = self._notice_replies, []
+        return items
+
+    def answer_tool(self, call, accepted: bool, detail: str) -> bool:
+        """propose_menu などの結果を Gemini に返す。"""
+        self._log("関数の結果", f"{call.name}: {'受け付けた' if accepted else '受け付けなかった'}({detail})")
+        return self.live.send_tool_result(call, accepted, detail)
 
     def status(self) -> AssistantStatus:
         if not self.uses_gemini:
@@ -274,12 +293,17 @@ class VoiceAssistant:
                     self.noise_interruptions += 1
                 self._log("途中で止まった", "選手の言葉で止まった" if heard_recently
                           else "言葉は聞き取れなかった(打球音・息づかいなどで止まったとみられる)")
-            self._notice_active = False
+            if self._notice_active and self._notice_tag:
+                self._notice_replies.append((self._notice_tag, self._reply.strip()))
+            self._notice_active, self._notice_tag = False, ""
             self._finish_turn("(途中で止めた)" if ev.kind == INTERRUPTED else "")
             return None, None
         if ev.kind == TOOL:
             m.on_activity(ev.time, reply=True)
             call = ev.call
+            if call.kind == "menu":
+                self._log("関数", f"{call.name}(メニューの提案。発射機は動かさない)")
+                return None, VoiceItem(menu_call=call)
             if call.kind not in (START, STOP):
                 self._log("関数", f"知らない関数 {call.name}")
                 self.live.send_tool_result(call, False, "その関数はありません")
