@@ -7,6 +7,7 @@
     for ev in live.events(): ...         # メインループで、待たずに取り出す(LiveEvent)
     live.send_tool_result(call, accepted, detail)   # start_launcher / stop_launcher の結果を返す
     live.reconnect("返事が来ない")       # 今の接続を切って、つなぎ直す
+    live.send_event("[システム通知] 結果=打ち返し成功")   # 装置からの知らせ(段階4。つながっていなければ捨てる)
     live.stop()
 
 発射機を動かすのはここではない:Gemini が start_launcher / stop_launcher を呼ぶと TOOL のイベントになり、
@@ -61,12 +62,30 @@ ACTIVE = "active"               # 音声が戻ったので、これからつな�
 # Gemini に渡す関数
 TOOL_START = "start_launcher"
 TOOL_STOP = "stop_launcher"
-TOOL_KINDS = {TOOL_START: "start", TOOL_STOP: "stop"}
+TOOL_MENU = "propose_menu"      # 段階6:練習メニューの提案(発射機は動かさない。プログラムが検査し、人が選んで始める)
+TOOL_KINDS = {TOOL_START: "start", TOOL_STOP: "stop", TOOL_MENU: "menu"}
+_MENU_SET_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "arc": {"type": "STRING", "enum": ["drive", "lob"], "description": "弾道。drive=ドライブ、lob=ロブ"},
+        "shots": {"type": "INTEGER", "description": "球数(5〜20)"},
+        "interval_sec": {"type": "NUMBER", "description": "発射の間隔[秒](5〜15)"},
+        "rest_sec": {"type": "INTEGER", "description": "セット後の休憩[秒](30〜180)"},
+        "goal": {"type": "STRING", "description": "このセットのねらい(30 文字まで。表示用)"},
+    },
+    "required": ["arc", "shots", "interval_sec", "rest_sec"],
+}
 FUNCTION_DECLARATIONS = [
     {"name": TOOL_START,
      "description": "シャトル発射機の自動狙い・自動発射を始める。選手がはっきり始めてほしいと言ったときだけ呼ぶ。"},
     {"name": TOOL_STOP,
      "description": "シャトル発射機をすぐ止める(ローラー停止・発射不可)。止めてほしいと聞こえたらすぐ呼ぶ。"},
+    {"name": TOOL_MENU,
+     "description": "練習メニューを提案する(画面に出すだけで、発射は始まらない。選手が選んで始める)。"
+                    "選手が練習メニューを頼んだときに呼ぶ。セットは 5 つまで。強さ・角度・狙う位置は決めない。",
+     "parameters": {"type": "OBJECT",
+                    "properties": {"sets": {"type": "ARRAY", "items": _MENU_SET_SCHEMA}},
+                    "required": ["sets"]}},
 ]
 
 
@@ -77,6 +96,7 @@ class ToolCall:
     kind: str                   # "start" / "stop"(知らない関数なら "")
     received_time: float        # monotonic
     connection: int             # どの接続で届いたか(つなぎ直した後の古い呼び出しには返さない)
+    args: dict = None           # 関数の引数(propose_menu だけが使う)
 
 
 @dataclass
@@ -204,6 +224,47 @@ class GeminiLive:
     @property
     def connected(self) -> bool:
         return self._session is not None
+
+    @property
+    def connected(self) -> bool:
+        """今、Gemini Live とのセッションが開いているか。"""
+        return self._session is not None and self._loop is not None
+
+    @property
+    def speaking(self) -> bool:
+        """Gemini が返事をしている途中か(返事の声が届き始めてから、話し終わるまで)。"""
+        return self._turn_replied
+
+    def send_event(self, text: str, reply: bool = True) -> bool:
+        """装置からの知らせを文字で送る(Gemini が選手への声かけに直して話す)。待たない。
+        つながっていなければ送らずに False(後からまとめて送らない)。送り方は settings.GEMINI_NOTICE_METHOD。
+        reply=False なら、返事をさせずに会話の材料として入れるだけ(send_client_content の turn_complete=False。
+        gemini-4-live のドキュメントで確認、2026-12-16)。"""
+        session, loop = self._session, self._loop
+        if session is None or loop is None:
+            return False
+        if not reply:
+            coro = session.send_client_content(turns=[{"role": "user", "parts": [{"text": text}]}],
+                                               turn_complete=False)
+        elif settings.GEMINI_NOTICE_METHOD == "realtime":
+            coro = session.send_realtime_input(text=text)
+        else:
+            coro = session.send_client_content(turns=[{"role": "user", "parts": [{"text": text}]}],
+                                               turn_complete=True)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+            return False
+        fut.add_done_callback(self._log_event_error)
+        return True
+
+    def _log_event_error(self, fut) -> None:
+        if fut.cancelled():
+            return
+        e = fut.exception()
+        if e is not None:
+            log.warning("Gemini に知らせを送れませんでした: %s", self._describe(e))
 
     @property
     def sending(self) -> bool:
@@ -424,9 +485,10 @@ class GeminiLive:
         tool_call = getattr(msg, "tool_call", None)
         if tool_call is not None:
             for fc in (getattr(tool_call, "function_calls", None) or []):
+                args = getattr(fc, "args", None)
                 call = ToolCall(call_id=getattr(fc, "id", "") or "", name=getattr(fc, "name", "") or "",
                                 kind=TOOL_KINDS.get(getattr(fc, "name", ""), ""), received_time=now,
-                                connection=self._connection)
+                                connection=self._connection, args=dict(args) if isinstance(args, dict) else args)
                 log.info("Gemini Live:%s が呼ばれました。", call.name)
                 self._emit(TOOL, call=call)
         sc = getattr(msg, "server_content", None)

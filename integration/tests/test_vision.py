@@ -390,6 +390,64 @@ class CameraWorkerTest(unittest.TestCase):
         self.assertEqual(seen, [0])                 # MediaPipe には真っ黒(何も描かれていない)映像が渡る
         self.assertGreater(int(worker.latest_frame().sum()), 0)  # 表示用の映像には描かれている
 
+    def test_tracks_for_rally_judgement(self):
+        """段階3用:画像の中のシャトルの枠と、人の両肩の中点を、撮った時刻(カメラの遅れを引く)で残す。"""
+        worker = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), FakePoseDetector())
+        with umock.patch.object(config, "CAMERA_LATENCY_SEC", 0.05):
+            for i in range(4):
+                worker.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        pts = worker.shuttle_track(0.0, 100.0)
+        self.assertEqual(len(pts), 4)
+        p = pts[0]
+        self.assertAlmostEqual(p.t, 9.95)
+        self.assertEqual((p.u, p.v, p.w, p.h), (620.0, 315.0, 40.0, 30.0))   # 信頼度が一番高い枠
+        self.assertAlmostEqual(p.confidence, 0.9)
+        self.assertEqual(len(worker.shuttle_track(10.0, 10.2)), 2)
+        people = worker.person_track(0.0, 100.0)
+        self.assertEqual(len(people), 4 // config.POSE_INFERENCE_INTERVAL)
+        self.assertEqual(worker.width, 1280)
+
+    def test_form_frames_from_world_landmarks(self):
+        """段階5:3 次元の骨格から関節の角度を出し、撮った時刻で残す。無ければ残さない。--no-form なら出さない。"""
+        from form import ELBOW
+        from test_form import body
+
+        class WorldPose(FakePoseDetector):
+            def detect(self, frame, timestamp_ms):
+                self.last_world_landmarks = body(120.0)
+                return super().detect(frame, timestamp_ms)
+
+        worker = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), WorldPose())
+        for i in range(4):
+            worker.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        frames = worker.form_frames(0.0, 100.0)
+        self.assertEqual(len(frames), 4 // config.POSE_INFERENCE_INTERVAL)
+        self.assertAlmostEqual(frames[0].angles[ELBOW], 120.0, places=3)
+        plain = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), FakePoseDetector())
+        for i in range(config.POSE_INFERENCE_INTERVAL):
+            plain.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        self.assertGreater(plain._pose_calls, 0)
+        self.assertEqual(plain.form_frames(0.0, 100.0), [])
+        off = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), WorldPose())
+        off.form_enabled = False
+        for i in range(config.POSE_INFERENCE_INTERVAL):
+            off.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        self.assertEqual(off.form_frames(0.0, 100.0), [])
+
+    def test_form_error_turns_off_only_form(self):
+        class BrokenWorld(FakePoseDetector):
+            @property
+            def last_world_landmarks(self):
+                raise RuntimeError("テスト用のエラー")
+
+        worker = CameraWorker(FakeCapture(0), 1280, 720, INTR, FakeShuttleDetector(), BrokenWorld())
+        with self.assertLogs("launcher", level="ERROR"):
+            for i in range(config.POSE_INFERENCE_INTERVAL):
+                worker.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 10.0 + i * 0.1)
+        self.assertFalse(worker.form_enabled)
+        worker.process_frame(np.zeros((720, 1280, 3), np.uint8), 0.0, 11.0)
+        self.assertEqual(len(worker.shuttle_track(0.0, 100.0)), config.POSE_INFERENCE_INTERVAL + 1)  # カメラの処理は続く
+
     def test_startup_stage_is_reported(self):
         import threading
         gate = threading.Event()

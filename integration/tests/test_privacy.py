@@ -44,7 +44,9 @@ class NoMediaInGitTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, f"{path} が除外されていません")
         for path in ("integration/voice_logs/voice_x_0001.wav", "integration/voice_logs/voice_x.csv",
                      "integration/voice_logs/voice_x.log", "a/b/REC.WAV", "memo.M4A", "x.mp3", "x.FLAC", "x.ogg",
-                     "x.raw", "x.PCM", "integration/sticks3/sticks3_voice/secrets.h"):
+                     "x.raw", "x.PCM", "integration/sticks3/sticks3_voice/secrets.h",
+                     "integration/practice_logs/20261216_x/imu.csv", "integration/practice_logs/20261216_x/events.csv",
+                     "integration/practice_logs/20261216_x/camera_latency.csv"):
             result = subprocess.run(["git", "check-ignore", "-q", "--no-index", path], cwd=REPO)
             self.assertEqual(result.returncode, 0, f"{path} が除外されていません")
         result = subprocess.run(["git", "check-ignore", "-q", "--no-index",

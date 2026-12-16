@@ -90,6 +90,11 @@ class AutoController:
         self._aim_since = None          # _aim_point を決めた時刻
         self._speed_for = None          # 強さを選んだときの _aim_since(狙う立ち位置が変わったら選び直す)
         self._pending: List[_PendingCatch] = []
+        # 出来事を知らせる先 f(種類, 発射番号, 内容, monotonic)。練習の記録(practice_log.py)が使う。
+        # 知らせるだけで、撃つ条件や撃ち方には関わらない。知らせる先でエラーが起きたら、知らせるのをやめる
+        self.on_event = None
+        # 練習メニュー(段階6)のセットの発射の間隔。AUTO_FIRE_INTERVAL_SEC より長いときだけ効く(短くはできない)
+        self.menu_interval_sec: Optional[float] = None
         # 速度学習版:弾道はドライブに固定し、強さは speed_learn が決める
         self.speed_learn = speed_learn
         self._speed_learn_status: Optional[SpeedLearnStatus] = None
@@ -115,6 +120,7 @@ class AutoController:
             self.fire_enabled = False
             self.speed_pending = False
         log.info("自動狙い: %s", "オン" if self.aim_enabled else "オフ")
+        self._notify("自動狙い", None, "オン" if self.aim_enabled else "オフ")
 
     def toggle_fire(self) -> None:
         if not self.fire_enabled and not self.aim_enabled:
@@ -122,6 +128,7 @@ class AutoController:
             return
         self.fire_enabled = not self.fire_enabled
         log.info("自動発射: %s", "オン" if self.fire_enabled else "オフ")
+        self._notify("自動発射", None, "オン" if self.fire_enabled else "オフ")
 
     def toggle_arc(self) -> None:
         """弾道を 低い(ドライブ)⇔ 高い(ロブ)で切り替える。自動狙いがオンなら、すぐに狙い直す。"""
@@ -131,6 +138,22 @@ class AutoController:
         self.arc = ballistics.ARC_HIGH if self.arc == ballistics.ARC_LOW else ballistics.ARC_LOW
         log.info("弾道: %s", ballistics.ARC_LABELS[self.arc])
         self._speed_for = None   # 弾道で届く範囲が変わるので、強さも選び直す
+
+    def set_arc(self, arc: str) -> bool:
+        """弾道を決めた値にする(練習メニューのセット)。速度学習版ではドライブのまま。変えたら True。"""
+        if arc not in (ballistics.ARC_LOW, ballistics.ARC_HIGH) or arc == self.arc:
+            return False
+        if self.speed_learn is not None:
+            log.warning("速度学習版では、弾道はドライブのままです。")
+            return False
+        self.arc = arc
+        log.info("弾道: %s(練習メニュー)", ballistics.ARC_LABELS[self.arc])
+        self._speed_for = None
+        return True
+
+    def fire_interval_sec(self) -> float:
+        """自動発射の間隔。練習メニューの間隔が長ければそちら(AUTO_FIRE_INTERVAL_SEC より短くはならない)。"""
+        return max(config.AUTO_FIRE_INTERVAL_SEC, self.menu_interval_sec or 0.0)
 
     def enable_auto(self, why: str, pick_speed: bool = False) -> None:
         """自動狙いと自動発射をオンにする(M と F を押したのと同じ)。音声の「スタート」から使う。
@@ -150,6 +173,16 @@ class AutoController:
         if self.aim_enabled or self.fire_enabled:
             self.aim_enabled = self.fire_enabled = False
             log.info("自動狙い・自動発射をオフにしました(%s)。", why)
+            self._notify("自動オフ", None, why)
+
+    def _notify(self, kind: str, shot_id, text: str, t: float = None) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(kind, shot_id, text, self._clock() if t is None else t)
+        except Exception as e:      # 記録の不具合で、発射機の操作を止めない
+            log.error("出来事を記録できませんでした(%s: %s)。記録をやめます。", type(e).__name__, e)
+            self.on_event = None
 
     def _auto_speed(self, status) -> None:
         """自動狙いの間、狙う立ち位置が変わるたびに、学習した速さから強さを選んで設定する。
@@ -299,8 +332,9 @@ class AutoController:
             reasons.append(REASON_NOT_SETTLED)
         if self._speed_learn_status is not None and self._speed_learn_status.finished:
             reasons.append(REASON_SPEED_LEARN_DONE)
-        if self._last_fire is not None and now - self._last_fire < config.AUTO_FIRE_INTERVAL_SEC:
-            reasons.append(f"前の発射から {config.AUTO_FIRE_INTERVAL_SEC:.0f} 秒たっていません")
+        interval = self.fire_interval_sec()
+        if self._last_fire is not None and now - self._last_fire < interval:
+            reasons.append(f"前の発射から {interval:.0f} 秒たっていません")
         reasons.extend(status.fire_reasons)
         return reasons
 
@@ -358,6 +392,9 @@ class AutoController:
             shot.person_distance_cm = sol.person_distance_cm
             shot.person_yaw_deg = sol.person_yaw_deg
         self.shot_log.add(shot)
+        self._notify("発射", shot.shot_id,
+                     f"{'自動' if trigger == 'auto' else '1キー'} 強さ{speed} yaw{yaw:+.1f} pitch{pitch:+.1f} "
+                     f"弾道{self.arc}", self._last_fire)
         if config.AUTO_LABEL_ENABLED and self._aim_point is not None:
             self._pending.append(_PendingCatch(shot, self._last_fire, self._aim_point))
         where = (f"人まで {shot.person_distance_cm / 100:.2f}m" if shot.person_distance_cm is not None
@@ -385,6 +422,8 @@ class AutoController:
         for p in done:
             result = estimate_catch(p.baseline, p.samples, p.t_fire)
             self.shot_log.apply_auto(p.shot, result)
+            self._notify("自動判定", p.shot.shot_id,
+                         self._auto_text(p.shot) if result.usable else f"判定できない: {result.note}")
             if not result.usable:
                 log.info("#%d の自動判定はできませんでした: %s。Z/X/C キーか文章で入力してください。",
                          p.shot.shot_id, result.note)
@@ -417,6 +456,7 @@ class AutoController:
                         "巻き尺で測って「飛距離4.5m」のように入力してください。", shot.shot_id)
             return
         self.shot_log.apply_quick(shot, label)
+        self._notify("キー判定", shot.shot_id, QUICK_LABEL_TEXT[label])
         if shot.label_source() != "key":
             log.info("#%d: キー「%s」を記録しました(文章で入力した結果を優先します)。",
                      shot.shot_id, QUICK_LABEL_TEXT[label])
@@ -438,6 +478,7 @@ class AutoController:
             if shot_id is None:
                 log.warning("取り消す入力がありません。")
                 return
+            self._notify("取り消し", shot_id, "直前の入力を取り消した")
             self._relearn(f"#{shot_id} の直前の入力を取り消しました")
             return
         shot = self.shot_log.get(cmd.shot_id)
@@ -448,6 +489,7 @@ class AutoController:
             return
         fb = cmd.feedback
         self.shot_log.apply_feedback(shot, fb)
+        self._notify("文章", shot.shot_id, fb.text)
         if not fb.usable:
             log.info("#%d にメモとして保存しました(学習には使いません): %s", shot.shot_id, fb.text)
             return
