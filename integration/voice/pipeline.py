@@ -86,8 +86,9 @@ class VoicePipeline:
     def __init__(self, port: int = settings.LISTEN_PORT, host: str = None, engine=None,
                  segmenter_config: SegmenterConfig = None, protocol: str = settings.PROTOCOL,
                  audio_port: int = settings.UDP_AUDIO_PORT, imu_port: int = settings.UDP_IMU_PORT,
-                 device_id: str = settings.DEVICE_ID, audio_listener=None):
+                 device_id=settings.DEVICE_IDS, audio_listener=None):
         """port は TCP のとき、audio_port・imu_port・device_id は UDP のときに使う。
+        device_id はカンマ区切りで複数受け付けられる(使うのは 1 本ずつ。voice/udp_receiver.py)。
 
         audio_listener(samples) を渡すと、受け取った音をすべてそのまま渡す(受信スレッドから。Gemini Live に送る)。
         """

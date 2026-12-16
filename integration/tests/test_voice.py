@@ -489,6 +489,99 @@ def udp_packets(samples, seq_start=0, device_id="RACKET2"):
             for k in range(len(samples) // 320)]
 
 
+class UdpDeviceSwitchTest(unittest.TestCase):
+    """RACKET2・RACKET1 を受け付けて、1 本ずつ使う(パケットを直接渡す。ソケットは使わない)。"""
+
+    def setUp(self):
+        from voice.udp_receiver import UdpReceiver
+        self.audio, self.imu, self.resets = [], [], []
+        self.r = UdpReceiver(audio_port=0, imu_port=0, device_id="RACKET2,RACKET1",
+                             on_audio=lambda samples, now, ms: self.audio.append(now),
+                             on_reset=self.resets.append, on_imu=self.imu.append)
+
+    def send_audio(self, device, seq, now):
+        data = encode_audio_packet(device, seq, seq * 20_000, np.zeros(320, np.int16))
+        self.r._handle_audio(data, ("192.168.0.2", 1), now)
+
+    def send_imu(self, device, seq, now):
+        self.r._handle_text(encode_imu_line(device, seq, seq * 10_000, 0, 0, 1, 0, 0, 0), ("192.168.0.2", 1), now)
+
+    def test_default_accepts_both(self):
+        from voice import settings
+        from voice.udp_receiver import parse_device_ids
+        self.assertEqual(parse_device_ids(settings.DEVICE_IDS), ("RACKET2", "RACKET1"))
+        self.assertEqual(parse_device_ids(" A , B,A,"), ("A", "B"))
+        self.assertEqual(parse_device_ids(["X"]), ("X",))
+        with self.assertRaises(ValueError):
+            parse_device_ids(" , ")
+
+    def test_first_device_wins_then_switches_when_quiet(self):
+        self.send_audio("RACKET1", 0, 10.00)            # RACKET1 が先
+        self.send_imu("RACKET1", 0, 10.01)
+        self.send_audio("RACKET2", 0, 10.02)            # 同時に来た RACKET2 は捨てる
+        self.send_imu("RACKET2", 0, 10.02)
+        self.send_audio("RACKET1", 1, 10.50)
+        st = self.r.status()
+        self.assertEqual((st.device_id, st.active_device), ("RACKET2,RACKET1", "RACKET1"))
+        self.assertEqual((st.audio_packets, st.imu_packets, st.other_device_packets), (2, 1, 2))
+        self.assertEqual([i.device_id for i in self.imu], ["RACKET1"])
+        self.assertEqual(self.resets, [])
+        # RACKET1 が 1 秒以上届かない → RACKET2 に切り替える(連番は最初から数え直すので、抜けにしない)
+        self.send_audio("RACKET2", 500, 12.00)
+        self.send_audio("RACKET2", 501, 12.02)
+        st = self.r.status()
+        self.assertEqual((st.active_device, st.device_switches), ("RACKET2", 1))
+        self.assertEqual((st.audio_packets, st.filled_packets, st.dropped_old), (4, 0, 0))
+        self.assertEqual(len(self.resets), 1)
+        # 今度は RACKET1 が捨てられる
+        self.send_audio("RACKET1", 2, 12.04)
+        self.assertEqual(self.r.status().audio_packets, 4)
+
+    def test_imu_alone_keeps_device(self):
+        """音声が止まっても IMU が届いている間は切り替えない。"""
+        self.send_audio("RACKET2", 0, 10.0)
+        for k in range(30):
+            self.send_imu("RACKET2", k, 10.1 + k * 0.1)
+        self.send_audio("RACKET1", 0, 13.0)
+        self.assertEqual(self.r.status().active_device, "RACKET2")
+
+    def test_select_device_by_button(self):
+        """ボタン(T キー)で 1 本に決めたら、もう 1 本は届いていても使わない。すぐ切り替わる。"""
+        self.send_audio("RACKET2", 0, 10.00)
+        self.assertEqual(self.r.next_device(), "RACKET1")
+        self.r.select_device("RACKET1")
+        st = self.r.status()
+        self.assertEqual((st.selected_device, st.active_device, st.device_switches), ("RACKET1", "", 1))
+        self.assertEqual(len(self.resets), 1)           # 区切り中の発話を捨てる
+        self.send_audio("RACKET2", 1, 10.02)            # 選んでいない方は捨てる(まだ届いていても)
+        self.send_audio("RACKET1", 900, 10.03)          # 選んだ方はすぐ使う(1 秒待たない)
+        self.send_imu("RACKET1", 0, 10.03)
+        st = self.r.status()
+        self.assertEqual((st.active_device, st.audio_packets, st.imu_packets), ("RACKET1", 2, 1))
+        self.assertEqual((st.filled_packets, st.dropped_old), (0, 0))
+        # RACKET1 が止まっても、自動では RACKET2 に戻らない
+        self.send_audio("RACKET2", 2, 20.0)
+        self.assertEqual(self.r.status().active_device, "RACKET1")
+        # もう一度押すと RACKET2
+        self.assertEqual(self.r.next_device(), "RACKET2")
+        self.r.select_device("RACKET2")
+        self.send_audio("RACKET2", 3, 20.1)
+        self.assertEqual(self.r.status().active_device, "RACKET2")
+        with self.assertRaises(ValueError):
+            self.r.select_device("RACKET9")
+
+    def test_next_device_before_anything_arrives(self):
+        self.assertEqual(self.r.next_device(), "RACKET2")      # まだ何も届いていなければ 1 つ目
+        self.r.select_device("RACKET2")
+        self.assertEqual(self.r.status().device_switches, 0)  # 使っていた装置がないので、切り替えに数えない
+        self.assertEqual(self.resets, [])
+
+    def test_unknown_device_never_used(self):
+        self.send_audio("RACKET9", 0, 10.0)
+        st = self.r.status()
+        self.assertEqual((st.active_device, st.audio_packets, st.other_devices), ("", 0, ("RACKET9",)))
+
+
 class UdpPipelineTest(unittest.TestCase):
     def make(self, engine=None, device_id="RACKET2"):
         p = VoicePipeline(host="127.0.0.1", engine=engine or FakeEngine(), protocol="udp",
@@ -620,10 +713,12 @@ class UdpScreenTest(unittest.TestCase):
             return TranscriberStatus(state=STATE_READY, model_name="m", device="cpu", error="", queued=0, dropped=0,
                                      done=0)
         args = voice_test.parse_args([])
-        self.assertEqual((args.protocol, args.audio_port, args.imu_port, args.device_id), ("udp", 5004, 5001, "RACKET2"))
+        self.assertEqual((args.protocol, args.audio_port, args.imu_port, args.device_id),
+                         ("udp", 5004, 5001, "RACKET2,RACKET1"))
         imu = parse_text_line("RACKET2,1,2,0.0,0.6,0.8,3,4,0")
         imu.pc_time = time.monotonic()
-        rs = UdpReceiverStatus(receiving=True, peer="192.168.11.8", device_id="RACKET2", audio_packets=10,
+        rs = UdpReceiverStatus(receiving=True, peer="192.168.11.8", device_id="RACKET2,RACKET1",
+                               active_device="RACKET2", audio_packets=10,
                                filled_packets=2, imu_receiving=True, latest_imu=imu)
         st = VoiceStatus(rs, TS(), False, 0)
         lines, _ = voice_test.build_lines(st, [], voice_test.Tally(), [], args, "x.csv", "", "Gemini:キーなし")

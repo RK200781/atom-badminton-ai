@@ -22,7 +22,10 @@ PROTOCOL = "udp"
 UDP_LISTEN_HOST = "0.0.0.0"
 UDP_AUDIO_PORT = 5004       # 音声(見出し 18 バイト + PCM 320 サンプル)
 UDP_IMU_PORT = 5001         # IMU の行(100 回/秒)と、ボタンのコマンドの行
-DEVICE_ID = "RACKET2"       # 受け付ける装置ID。ほかの装置ID のパケットは数えるだけで捨てる
+DEVICE_ID = "RACKET2"       # 送るとき(voice_send_wav.py 等)の装置ID
+# 受け付ける装置ID(カンマ区切り)。どれか 1 本ずつ使う:届いている方に合わせ、それが UDP_ALIVE_SEC 届かなくなったら
+# 別の方に切り替える(2 本同時には使わない。もう 1 本のパケットは数えるだけで捨てる)。ほかの装置ID も捨てる
+DEVICE_IDS = "RACKET2,RACKET1"
 UDP_RCVBUF_BYTES = 1024 * 1024
 UDP_AUDIO_SAMPLES = 320     # 1 パケットのサンプル数(20ms)。これ以外は捨てる
 

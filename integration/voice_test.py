@@ -126,7 +126,7 @@ def udp_lines(rs, wav_note):
         problems.append(f"ほかの装置 {rs.other_device_packets}(" + ",".join(rs.other_devices) + ")")
     detail = "、".join([f"音声 {rs.audio_packets} 個({rs.audio_rate:.0f}/秒)"] + problems)
     if rs.receiving:
-        lines.append((f"StickS3:受信中 {rs.peer} 装置 {rs.device_id}({detail})",
+        lines.append((f"StickS3:受信中 {rs.peer} 装置 {rs.active_device}({detail})",
                       YELLOW if problems else GREEN))
     else:
         lines.append((f"StickS3:受信なし(音声 UDP {rs.audio_port}・IMU UDP {rs.imu_port}、装置 {rs.device_id})"
@@ -325,7 +325,8 @@ def parse_args(argv=None):
                    help=f"UDP:音声の受信ポート(既定 {settings.UDP_AUDIO_PORT})")
     p.add_argument("--imu-port", type=int, default=settings.UDP_IMU_PORT,
                    help=f"UDP:IMU・ボタンの受信ポート(既定 {settings.UDP_IMU_PORT})")
-    p.add_argument("--device-id", default=settings.DEVICE_ID, help=f"UDP:受け付ける装置ID(既定 {settings.DEVICE_ID})")
+    p.add_argument("--device-id", default=settings.DEVICE_IDS,
+                   help=f"UDP:受け付ける装置ID(カンマ区切り。使うのは 1 本ずつ。既定 {settings.DEVICE_IDS})")
     p.add_argument("--port", type=int, default=settings.LISTEN_PORT,
                    help=f"TCP:受信ポート(既定 {settings.LISTEN_PORT}。--protocol tcp のとき)")
     p.add_argument("--save-imu", action="store_true", help="UDP:IMU を CSV に記録する(既定は記録しない)")
@@ -392,7 +393,8 @@ def main(argv=None) -> int:
             gemini_check = GeminiCheck(gemini_cfg)
             gemini_check.start()
         if args.wav is not None:
-            feeder = WavFeeder(args.wav, pipeline, realtime=not args.wav_fast, device_id=args.device_id)
+            feeder = WavFeeder(args.wav, pipeline, realtime=not args.wav_fast,
+                               device_id=args.device_id.split(",")[0].strip())   # 送るのは 1 つ目の装置ID
             feeder.start()
         screen = TextScreen()
         history = collections.deque(maxlen=settings.HISTORY_SIZE)
