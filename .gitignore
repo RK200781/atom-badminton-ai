@@ -69,5 +69,7 @@ integration/shots/*
 *.[wW][mM][aA]
 # 音声テスト版(integration/voice_test.py)の記録。認識した文・ログ・発話の wav
 integration/voice_logs/
+# 練習の記録(integration/practice_log.py)。IMU と出来事。人の動きが分かるので共有しない
+integration/practice_logs/
 # StickS3 の Wi-Fi のパスワードなど(見本の secrets.example.h だけをコミットする)
 integration/sticks3/**/secrets.h

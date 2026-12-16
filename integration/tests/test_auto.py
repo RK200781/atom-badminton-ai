@@ -497,6 +497,35 @@ class AutoControllerTest(unittest.TestCase):
             status = self.ctl.tick(person)
         return status
 
+    def test_events_notified_for_practice_log(self):
+        """練習の記録へ:発射・判定・自動のオン/オフを知らせる(撃つ条件は変わらない)。"""
+        events = []
+        self.ctl.on_event = lambda kind, shot_id, text, t: events.append((kind, shot_id, text, t))
+        self.ctl.toggle_aim()
+        self.ctl.toggle_fire()
+        self.step(n=40)
+        self.assertEqual(self.launcher.fires, 1)
+        fire = next(e for e in events if e[0] == "発射")
+        self.assertEqual(fire[1], 1)
+        self.assertIn("自動", fire[2])
+        self.ctl.quick_label("ok")
+        self.ctl.disable("停止したため")
+        kinds = [e[0] for e in events]
+        for k in ("自動狙い", "自動発射", "発射", "キー判定", "自動オフ"):
+            self.assertIn(k, kinds)
+        self.assertIn(("自動オフ", None, "停止したため"), [e[:3] for e in events])
+
+    def test_broken_event_listener_does_not_stop_firing(self):
+        def broken(*a):
+            raise RuntimeError("壊れた")
+        self.ctl.on_event = broken
+        with self.assertLogs("launcher", level="ERROR"):
+            self.ctl.toggle_aim()
+        self.assertIsNone(self.ctl.on_event)        # 知らせるのをやめる
+        self.ctl.toggle_fire()
+        self.step(n=40)
+        self.assertEqual(self.launcher.fires, 1)
+
     def test_aim_off_does_not_move(self):
         st = self.step(n=10)
         self.assertEqual(self.launcher.aims, [])
@@ -543,6 +572,28 @@ class AutoControllerTest(unittest.TestCase):
         self.assertEqual(self.launcher.fires, 1)
         self.step(n=int(config.AUTO_FIRE_INTERVAL_SEC / 0.05) + 2)
         self.assertEqual(self.launcher.fires, 2)
+
+    def test_menu_interval_only_lengthens(self):
+        """練習メニュー(段階6)の間隔:長くはできるが、AUTO_FIRE_INTERVAL_SEC より短くはできない。"""
+        self.ctl.menu_interval_sec = 1.0
+        self.assertEqual(self.ctl.fire_interval_sec(), config.AUTO_FIRE_INTERVAL_SEC)
+        self.ctl.menu_interval_sec = config.AUTO_FIRE_INTERVAL_SEC + 3
+        self.assertEqual(self.ctl.fire_interval_sec(), config.AUTO_FIRE_INTERVAL_SEC + 3)
+        self.ctl.toggle_aim()
+        self.ctl.toggle_fire()
+        self.step(n=40)
+        self.assertEqual(self.launcher.fires, 1)
+        self.step(n=int(config.AUTO_FIRE_INTERVAL_SEC / 0.05) + 2)
+        self.assertEqual(self.launcher.fires, 1)                 # ふつうの間隔では、まだ撃たない
+        self.step(n=int(3 / 0.05) + 2)
+        self.assertEqual(self.launcher.fires, 2)
+
+    def test_set_arc(self):
+        self.assertTrue(self.ctl.set_arc(ballistics.ARC_HIGH))
+        self.assertEqual(self.ctl.arc, ballistics.ARC_HIGH)
+        self.assertFalse(self.ctl.set_arc(ballistics.ARC_HIGH))
+        self.assertFalse(self.ctl.set_arc("bad"))
+        self.assertFalse(self.ctl.fire_enabled)                  # 弾道を変えても撃ち始めない
 
     def test_auto_fire_ignores_distance(self):
         """距離では撃つ・撃たないを決めない:近すぎても遠すぎても、止まっていれば撃つ。"""

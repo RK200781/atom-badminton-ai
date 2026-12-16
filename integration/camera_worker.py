@@ -9,6 +9,7 @@
 遅れないようにするため。カメラ側でエラーが起きてもスレッドが止まるだけで、発射機の操作は続けられる。
 """
 
+import collections
 import datetime
 import logging
 import threading
@@ -20,6 +21,9 @@ import cv2
 
 import config
 from camera import Intrinsics
+from form import FormFrame, joint_angles
+from imu_sync import camera_capture_time
+from rally_result import PersonPoint, ShuttlePoint
 from records import CsvRecorder
 from vision import (
     PERSON_CSV_HEADER, PERSON_NONE, SHUTTLE_CSV_HEADER,
@@ -48,6 +52,18 @@ class CameraStatus:
     frames: int = 0                         # 処理し終えたフレーム数
     stage: Optional[str] = None             # 最初のフレームを処理し終えるまでの、今の段階
     stage_elapsed: float = 0.0              # その段階に入ってからの秒数
+
+
+def shoulder_point(landmarks, width: int, height: int, t: float) -> Optional[PersonPoint]:
+    """両肩がはっきり見えていれば、その中点 [px](段階3で、シャトルが人から離れていくかを見るため)。"""
+    if landmarks is None or len(landmarks) <= 12:
+        return None
+    left, right = landmarks[11], landmarks[12]
+    for lm in (left, right):
+        if getattr(lm, "visibility", 1.0) < config.SHOULDER_VISIBILITY_THRESHOLD or \
+                getattr(lm, "presence", 1.0) < config.SHOULDER_PRESENCE_THRESHOLD:
+            return None
+    return PersonPoint(t, (left.x + right.x) / 2 * width, (left.y + right.y) / 2 * height)
 
 
 def make_recorders(run_stamp: Optional[str] = None):
@@ -97,6 +113,15 @@ class CameraWorker:
         self._frame_index = 0
         self._start_mono: Optional[float] = None
         self._last_landmarks = None   # 推論しないフレームでも骨格を描き続けるため、前回の結果を持っておく
+        # 段階3(打ち返せたかの判定)用:画像の中のシャトルの枠と、人(両肩の中点)を一定の秒数ためておく。
+        # 時刻は撮った時刻(カメラの遅れを引いたもの。IMU と同じ物差し)
+        track_len = int(config.CAMERA_TRACK_SEC * config.CAMERA_FPS) + 1
+        self._shuttle_points = collections.deque(maxlen=track_len)
+        self._person_points = collections.deque(maxlen=track_len)
+        self._form_frames = collections.deque(maxlen=track_len)     # 段階5:関節の角度(FormFrame)
+        self.form_hand = config.FORM_DOMINANT_ARM                   # 利き腕(auto_main の --hand)
+        self.form_enabled = True
+        self._form_error_logged = False
         self._pose_calls = 0
 
     # ---- main.py から使う ---------------------------------------------------
@@ -104,6 +129,40 @@ class CameraWorker:
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="camera", daemon=True)
         self._thread.start()
+
+    @property
+    def width(self) -> int:
+        return self._width
+
+    def shuttle_track(self, t0: float, t1: float):
+        """撮った時刻が t0〜t1 の、シャトルの枠(ShuttlePoint。時刻の順)。"""
+        with self._lock:
+            return [p for p in self._shuttle_points if t0 <= p.t <= t1]
+
+    def person_track(self, t0: float, t1: float):
+        """撮った時刻が t0〜t1 の、人の両肩の中点(PersonPoint。時刻の順)。"""
+        with self._lock:
+            return [p for p in self._person_points if t0 <= p.t <= t1]
+
+    def _add_form_frame(self, t: float) -> None:
+        """3 次元の骨格から関節の角度を出して残す。失敗してもカメラの処理は止めない(フォームだけやめる)。"""
+        try:
+            world = getattr(self._pose_detector, "last_world_landmarks", None)
+            angles = joint_angles(world, self.form_hand)
+        except Exception as e:
+            if not self._form_error_logged:
+                log.error("関節の角度を出せませんでした(%s: %s)。フォームの評価をやめます。", type(e).__name__, e)
+                self._form_error_logged = True
+            self.form_enabled = False
+            return
+        if angles:
+            with self._lock:
+                self._form_frames.append(FormFrame(t, angles))
+
+    def form_frames(self, t0: float, t1: float):
+        """撮った時刻が t0〜t1 の、関節の角度(FormFrame。時刻の順)。"""
+        with self._lock:
+            return [f for f in self._form_frames if t0 <= f.t <= t1]
 
     def latest_frame(self):
         with self._lock:
@@ -230,6 +289,12 @@ class CameraWorker:
                 if pos is not None:
                     best = ShuttleObservation(t_wall, *pos, float(confs[best_idx]))
             shuttle_drawing = (boxes, confs, best, best_box)
+            if best_box is not None:        # 距離が出せなくても、画像の中の位置は残す(判定は Z を使わない)
+                x1, y1, x2, y2 = (float(v) for v in best_box[:4])
+                point = ShuttlePoint(camera_capture_time(t_mono), (x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1,
+                                     float(confs[best_idx]))
+                with self._lock:
+                    self._shuttle_points.append(point)
             if best is not None:
                 if self._shuttle_rec is not None:
                     self._shuttle_rec.add(best.csv_row())
@@ -247,6 +312,12 @@ class CameraWorker:
                 if pose_first:
                     log.info("MediaPipe の初回の推論が終わりました(%.1f 秒)。", self._enter_stage(None))
                 self._last_landmarks = landmarks
+                shoulders = shoulder_point(landmarks, self._width, self._height, camera_capture_time(t_mono))
+                if shoulders is not None:
+                    with self._lock:
+                        self._person_points.append(shoulders)
+                if self.form_enabled and landmarks is not None:
+                    self._add_form_frame(camera_capture_time(t_mono))
                 person, note = person_position(landmarks, self._width, self._height, self._intr, t_wall)
                 # 記録は推論したフレームだけ(推論しないフレームは前回の結果の使い回しなので記録しない)
                 if person is not None and self._person_rec is not None:

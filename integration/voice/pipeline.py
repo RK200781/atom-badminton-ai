@@ -86,8 +86,11 @@ class VoicePipeline:
     def __init__(self, port: int = settings.LISTEN_PORT, host: str = None, engine=None,
                  segmenter_config: SegmenterConfig = None, protocol: str = settings.PROTOCOL,
                  audio_port: int = settings.UDP_AUDIO_PORT, imu_port: int = settings.UDP_IMU_PORT,
-                 device_id: str = settings.DEVICE_ID):
-        """port は TCP のとき、audio_port・imu_port・device_id は UDP のときに使う。"""
+                 device_id: str = settings.DEVICE_ID, audio_listener=None):
+        """port は TCP のとき、audio_port・imu_port・device_id は UDP のときに使う。
+
+        audio_listener(samples) を渡すと、受け取った音をすべてそのまま渡す(受信スレッドから。Gemini Live に送る)。
+        """
         if protocol not in PROTOCOLS:
             raise ValueError(f"protocol は {PROTOCOLS} のどれか({protocol!r} でした)")
         self.protocol = protocol
@@ -95,6 +98,8 @@ class VoicePipeline:
         self.segmenter = Segmenter(segmenter_config)
         self._seg_lock = threading.Lock()
         self._lost_in_utterance = 0     # 区切り中の発話の間に、連番の抜けを無音で埋めた数
+        self._audio_listener = audio_listener
+        self._last_voice_time = None    # 最後に声(区切りの音量以上)があった音を受け取った時刻(monotonic)
         self._results: "queue.Queue[VoiceResult]" = queue.Queue()
         self._imu_lock = threading.Lock()
         self._imu = collections.deque(maxlen=settings.IMU_QUEUE_MAX)
@@ -152,6 +157,11 @@ class VoicePipeline:
             self._buttons.clear()
         yield from items
 
+    def last_voice_time(self):
+        """最後に声があった時刻(monotonic。まだ一度もなければ None)。Gemini の指示の遅れを測るのに使う。"""
+        with self._seg_lock:
+            return self._last_voice_time
+
     def status(self) -> VoiceStatus:
         with self._seg_lock:
             active, discarded = self.segmenter.active, self.segmenter.discarded
@@ -160,8 +170,18 @@ class VoicePipeline:
     # ---- 受信スレッドの中 ----
 
     def _on_audio(self, samples, recv_time, stick_ms) -> None:
+        if self._audio_listener is not None:
+            try:
+                self._audio_listener(samples)
+            except Exception as e:     # 送る側の不具合で、Whisper の受信を止めない
+                log.warning("音声を渡す先でエラー: %s", e)
         with self._seg_lock:
             utterances = self.segmenter.feed(samples, recv_time, stick_ms)
+            loud = self.segmenter.last_loud_time
+            for utt in utterances:
+                loud = max(loud or 0.0, utt.speech_end_time)
+            if loud is not None and (self._last_voice_time is None or loud > self._last_voice_time):
+                self._last_voice_time = loud
             if self.protocol == PROTOCOL_UDP:
                 for utt in utterances:
                     utt.extra["lost_packets"] = self._lost_in_utterance

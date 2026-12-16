@@ -7,8 +7,10 @@
 
 faster-whisper==1.2.1
 
-# Gemini(今は voice_test.py --check-gemini だけ。将来、文字起こしをコマンドに変換するのに使う)
+# Gemini(auto_main.py --voice の Gemini Live、voice_test.py --check-gemini)
 # interactions(mic_IMU.ipynb と同じ呼び方)が使える版以上
 google-genai>=1.55.0
 # リポジトリ直下の .env から GEMINI_API_KEY を読む
 python-dotenv>=1.0.0
+# PC のスピーカーで鳴らす(Gemini の返事の声、VOICEVOX の知らせ)
+sounddevice>=0.5
