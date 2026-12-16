@@ -11,8 +11,11 @@
       (「何も来ない」= Gemini の聞き取りの文字起こしも、返事も、関数の呼び出しもない)
     ・FALLBACK で、LINK_RECOVER_STABLE_SEC 秒つながり続けた → ONLINE(「接続が戻りました」)
     ・予定どおりの切断(GoAway。約 10 分ごと)は、すぐつなぎ直すので切り替えない
-    ・起動してから一度もつながらないまま LINK_NO_REPLY_SEC 秒たった → 1 回だけ知らせる(「ジェミニにつながりません…」)
+    ・起動してから(または StickS3 の音声が戻ってから)つながらないまま LINK_NO_REPLY_SEC 秒たった
+      → 1 回だけ知らせる(「ジェミニにつながりません…」)
     ・初めてつながったときは、知らせずに ONLINE にする
+    ・StickS3 の音声が届かないので自分から切った(IDLE)→ 知らせずに FALLBACK。音声が戻って、つながったら
+      知らせずに ONLINE に戻す(選手がラケットを置いていただけなので、知らせはうるさいだけ)
 
 返事までの時間(話し終わり → Gemini の返事が届き始めるまで)も測る(issue #5 で秒数を決めるため)。
 """
@@ -67,18 +70,38 @@ class LinkMonitor:
         self._activity = collections.deque(maxlen=200)      # Gemini から何か来た時刻
         self._replies = collections.deque(maxlen=200)       # 返事が届き始めた時刻
         self._pending = None        # _Pending:返事を待っている発話
-        self._started_at = None
-        self._no_connect_announced = False
+        self._connect_deadline = None   # この時刻までにつながらなければ「つながりません」と知らせる
+        self._quiet_online = True       # 次につながったとき、知らせずに ONLINE にする(初めて・音声が戻ったとき)
+        self.idle = False               # StickS3 の音声が届かないので、つながずに待っている
 
     def start(self, now: float) -> None:
-        self._started_at = now
+        self._connect_deadline = now + self.no_reply_sec
+
+    # ---- StickS3 の音声の有無(Gemini Live が自分で切った・つなぎにいく) ----
+
+    def on_idle(self, now: float, reason: str):
+        self.idle = True
+        self.connected, self.connected_since = False, None
+        self._pending = None
+        self._connect_deadline = None
+        self._quiet_online = True
+        self.mode, self.reason = FALLBACK, reason
+        return None
+
+    def on_active(self, now: float):
+        self.idle = False
+        self._connect_deadline = now + self.no_reply_sec
+        self.reason = "Gemini Live に接続中"
+        return None
 
     # ---- Gemini Live のイベント ----
 
     def on_connected(self, now: float):
         self.connected, self.connected_since = True, now
-        if not self.ever_online:
-            self.ever_online = True
+        self._connect_deadline = None
+        self.ever_online = True
+        if self._quiet_online:
+            self._quiet_online = False
             return self._switch(ONLINE, "Gemini Live につながりました")
         return None
 
@@ -133,9 +156,9 @@ class LinkMonitor:
         if self.mode == FALLBACK and self.ever_online and self.connected \
                 and now - self.connected_since >= self.recover_sec:
             changes.append(self._switch(ONLINE, f"{self.recover_sec:.0f} 秒つながり続けた", settings.ANNOUNCE_BACK))
-        if not self.ever_online and not self._no_connect_announced and self._started_at is not None \
-                and now - self._started_at >= self.no_reply_sec:
-            self._no_connect_announced = True
+        if self._connect_deadline is not None and not self.connected and now >= self._connect_deadline:
+            self._connect_deadline = None
+            self._quiet_online = False      # つながったら「戻りました」と知らせる
             changes.append(LinkChange(self.mode, self.reason, settings.ANNOUNCE_NO_CONNECT))
         return changes
 

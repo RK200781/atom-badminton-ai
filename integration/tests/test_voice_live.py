@@ -23,13 +23,13 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from voice import settings  # noqa: E402
-from voice.assistant import SOURCE_GEMINI, SOURCE_WHISPER, VoiceAssistant  # noqa: E402
-from voice.commands import NONE, START, STOP, CommandResult  # noqa: E402
+from voice.assistant import SOURCE_GEMINI, SOURCE_WHISPER, VoiceAssistant, gemini_start_refusal  # noqa: E402
+from voice.commands import NONE, START, STOP, CommandResult, classify  # noqa: E402
 from voice.link import FALLBACK, ONLINE, LinkMonitor  # noqa: E402
-from voice.live import (CONNECTED, DISCONNECTED, HEARD, REPLY, STATE_NO_KEY, TOOL, TOOL_START, TOOL_STOP,  # noqa: E402
-                        GeminiLive, LiveEvent, LiveStatus, ToolCall, build_live_config)
+from voice.live import (ACTIVE, CONNECTED, DISCONNECTED, HEARD, IDLE, REPLY, STATE_IDLE, STATE_NO_KEY,  # noqa: E402
+                        TOOL, TOOL_START, TOOL_STOP, GeminiLive, LiveEvent, LiveStatus, ToolCall, build_live_config)
 from voice.llm import GeminiConfig, load_gemini_config  # noqa: E402
-from voice.player import AudioPlayer, resample  # noqa: E402
+from voice.player import AudioPlayer, make_beeps, resample  # noqa: E402
 from voice.records import EVENT_COLUMNS, EventLog, read_rows  # noqa: E402
 from voice.tts import Announcer, Voicevox, read_wav_bytes  # noqa: E402
 
@@ -137,8 +137,59 @@ class LinkMonitorTest(unittest.TestCase):
         self.assertEqual(c.announce, settings.ANNOUNCE_NO_CONNECT)
         self.assertEqual(m.tick(30.0), [])
         self.assertIsNone(m.on_disconnected(31.0, "x"))
-        c = m.on_connected(40.0)                     # 後からつながったら、知らせずに Gemini Live にする
+        # 「つながりません」と知らせた後なので、つながっても安定するまで待ち、「戻りました」と知らせる
+        self.assertIsNone(m.on_connected(40.0))
+        self.assertEqual(m.mode, FALLBACK)
+        [c] = m.tick(50.0)
+        self.assertEqual((c.mode, c.announce), (ONLINE, settings.ANNOUNCE_BACK))
+
+    def test_connected_in_time_is_quiet(self):
+        m = LinkMonitor(no_reply_sec=10.0)
+        m.start(0.0)
+        c = m.on_connected(9.0)
         self.assertEqual((c.mode, c.announce), (ONLINE, ""))
+        self.assertEqual(m.tick(30.0), [])
+
+    def test_idle_is_quiet_and_resumes_quietly(self):
+        m = self.online()
+        self.assertIsNone(m.on_idle(100.0, "StickS3 の音声が届かない"))   # 自分から切った:知らせない
+        self.assertEqual(m.mode, FALLBACK)                                  # Whisper のスタートも使えるように
+        self.assertTrue(m.idle)
+        self.assertEqual(m.tick(500.0), [])                                 # 待っている間は何も知らせない
+        m.on_active(500.0)
+        c = m.on_connected(501.0)
+        self.assertEqual((c.mode, c.announce), (ONLINE, ""))                # 戻っても知らせない
+        self.assertFalse(m.idle)
+
+    def test_idle_at_startup_does_not_announce(self):
+        m = LinkMonitor(no_reply_sec=10.0)
+        m.start(0.0)
+        m.on_idle(0.1, "StickS3 の音声が届かない")
+        self.assertEqual(m.tick(100.0), [])
+
+    def test_no_connection_after_audio_back_announced(self):
+        m = self.online()
+        m.on_idle(100.0, "x")
+        m.on_active(200.0)
+        self.assertEqual(m.tick(209.9), [])
+        [c] = m.tick(210.0)
+        self.assertEqual(c.announce, settings.ANNOUNCE_NO_CONNECT)
+        self.assertEqual(m.tick(300.0), [])
+
+
+class AnnouncementTextTest(unittest.TestCase):
+    def test_announcements_are_not_commands(self):
+        # スピーカーの知らせをラケットのマイクが拾っても、Whisper が命令と取り違えないこと
+        for text in (settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT):
+            self.assertEqual(classify(text).kind, NONE, text)
+            self.assertNotIn("スタート", text)
+            self.assertNotIn("ストップ", text)
+
+    def test_every_announcement_has_beeps(self):
+        for text in (settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT):
+            self.assertGreaterEqual(settings.ANNOUNCE_BEEPS[text], 1)
+        self.assertNotEqual(settings.ANNOUNCE_BEEPS[settings.ANNOUNCE_LOST],
+                            settings.ANNOUNCE_BEEPS[settings.ANNOUNCE_BACK])   # 切れた・戻ったを音で区別できる
 
 
 # ============================================================
@@ -210,13 +261,14 @@ def content(**kw):
 
 
 class GeminiLiveTest(unittest.TestCase):
-    def make(self, fail_first=0):
+    def make(self, fail_first=0, idle_sec=None, resume_sec=0.2):
         self.connect = FakeConnect(fail_first)
         self.audio_out = []
         self.interrupted = []
         live = GeminiLive(GeminiConfig(api_key=KEY, live_model="test-live"), connect=self.connect,
                           on_audio_out=lambda d, r: self.audio_out.append((d, r)),
-                          on_interrupted=lambda: self.interrupted.append(1), retry_sec=(0.05,))
+                          on_interrupted=lambda: self.interrupted.append(1), retry_sec=(0.05,),
+                          idle_sec=idle_sec, resume_sec=resume_sec)
         live.start()
         self.addCleanup(live.stop)
         self.events = []
@@ -320,6 +372,36 @@ class GeminiLiveTest(unittest.TestCase):
         self.wait_event(live, CONNECTED)
         self.assertEqual(len(self.connect.sessions), 2)
 
+    def test_waits_for_audio_and_drops_when_audio_stops(self):
+        live = self.make(idle_sec=0.4, resume_sec=0.2)
+        self.assertIn("届かない", self.wait_event(live, IDLE).text)       # 音声が来るまで、つながない
+        time.sleep(0.3)
+        self.assertEqual(self.connect.sessions, [])
+        self.assertEqual(live.status().state, STATE_IDLE)
+        self.assertFalse(live.sending)
+        stop_feed = []
+
+        def feeder():
+            while not stop_feed:
+                live.feed_audio(np.zeros(320, np.int16))
+                time.sleep(0.02)
+        import threading
+        t = threading.Thread(target=feeder, daemon=True)
+        t.start()
+        self.wait_event(live, ACTIVE)
+        self.wait_event(live, CONNECTED)
+        self.assertTrue(live.sending)
+        time.sleep(0.6)                                     # 音声が届いている間は切らない
+        self.assertEqual(len(self.connect.sessions), 1)
+        stop_feed.append(1)
+        t.join()
+        self.wait_event(live, IDLE)                         # 止まったら自分から切る(DISCONNECTED は出さない)
+        self.assertFalse(any(e.kind == DISCONNECTED for e in self.events))
+        self.assertFalse(live.sending)
+        live.feed_audio(np.zeros(320, np.int16))
+        self.wait_event(live, CONNECTED)                    # 戻ったら、つなぎ直す
+        self.assertEqual(len(self.connect.sessions), 2)
+
     def test_live_model_from_dotenv(self):
         with tempfile.TemporaryDirectory() as d:
             env = Path(d) / ".env"
@@ -361,6 +443,7 @@ class FakeLive:
         self.results = []
         self.reconnects = []
         self.started = False
+        self.sending = False
 
     def start(self):
         self.started = True
@@ -400,6 +483,11 @@ class FakePlayer:
     def __init__(self):
         self.cleared = 0
         self.error = ""
+        self.last_sound_time = None
+        self.beeps = []
+
+    def beep(self, count):
+        self.beeps.append(count)
 
     def start(self):
         return True
@@ -482,6 +570,83 @@ class VoiceAssistantTest(unittest.TestCase):
         self.assertFalse(cmd.dropped)
         a.report(cmd, SimpleNamespace(accepted=False, detail="カメラが使えないので、自動で狙えない"))
         self.assertEqual(self.live.results, [("c1", False, "カメラが使えないので、自動で狙えない")])
+
+    def start_call(self, a, voice_time, cid="s1"):
+        self.pipeline.voice_time = voice_time
+        self.event(TOOL, call=ToolCall(cid, TOOL_START, "start", self.now, 1))
+        return a.poll()
+
+    def test_gemini_start_without_player_voice_refused(self):
+        # プログラムから送った文などで Gemini が start_launcher を呼んでも、選手の声がなければ始めない
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.assertEqual(self.start_call(a, None), [])
+        self.assertEqual(self.live.results[0][:2], ("s1", False))
+        self.assertIn("声を聞いていない", self.live.results[0][2])
+        self.assertIn("受け付けなかった", a.status().last_note)
+
+    def test_gemini_start_with_old_voice_refused(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.assertEqual(self.start_call(a, 46.9), [])
+        self.assertIn("秒たっている", self.live.results[0][2])
+
+    def test_gemini_start_overlapping_speaker_refused(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.player.last_sound_time = 49.5          # マイクの声は、スピーカーが鳴っていた時のもの
+        self.assertEqual(self.start_call(a, 49.6), [])
+        self.assertIn("スピーカー", self.live.results[0][2])
+        self.player.last_sound_time = 48.0          # スピーカーが鳴り終わってから話した
+        [item] = self.start_call(a, 49.0, "s2")
+        self.assertEqual(item.command.command.kind, START)
+
+    def test_gemini_stop_always_accepted(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.pipeline.voice_time = None
+        self.event(TOOL, call=ToolCall("t1", TOOL_STOP, "stop", 50.0, 1))
+        [item] = a.poll()
+        self.assertEqual((item.command.command.kind, item.command.source), (STOP, SOURCE_GEMINI))
+        self.assertEqual(self.live.results, [])
+
+    def test_refusal_rules(self):
+        self.assertTrue(gemini_start_refusal(None, None, 10.0, 3.0))
+        self.assertEqual(gemini_start_refusal(9.0, None, 10.0, 3.0), "")
+        self.assertTrue(gemini_start_refusal(6.9, None, 10.0, 3.0))
+        self.assertTrue(gemini_start_refusal(9.0, 8.8, 10.0, 3.0))
+        self.assertEqual(gemini_start_refusal(9.0, 8.0, 10.0, 3.0), "")
+
+    def test_idle_events_do_not_announce(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 100.0
+        self.event(IDLE, text="StickS3 の音声が届かない")
+        a.poll()
+        self.assertEqual(a.mode, FALLBACK)
+        self.now = 400.0
+        a.poll()
+        self.event(ACTIVE)
+        self.event(CONNECTED)
+        a.poll()
+        self.assertEqual(a.mode, ONLINE)
+        self.assertEqual(self.announcer.said, [])
+        self.assertIn("音声待ち", [r["種類"] for r in read_rows(self.log.path)])
+
+    def test_sending_status(self):
+        a = self.make()
+        self.live.sending = True
+        st = a.status()
+        self.assertTrue(st.sending)
+        self.assertEqual(st.sending_label, "声を Google に送信中")
+        self.live.sending = False
+        self.assertEqual(a.status().sending_label, "声は送っていません")
+        b = self.make(has_key=False)
+        self.assertEqual(b.status().sending_label, "声は外部に送っていません")
 
     def test_unknown_tool_answered_without_command(self):
         a = self.make()
@@ -577,6 +742,28 @@ class PlayerTest(unittest.TestCase):
         p.clear()
         self.assertEqual(list(streams[0].pull(2)), [0, 0])
 
+    def test_beep_and_last_sound_time(self):
+        streams = []
+        now = [5.0]
+        p = AudioPlayer(rate=24000, clock=lambda: now[0],
+                        stream_factory=lambda r, d, cb: streams.append(FakeStream(r, d, cb)) or streams[-1])
+        p.start()
+        self.assertIsNone(p.last_sound_time)
+        streams[0].pull(10)
+        self.assertIsNone(p.last_sound_time)        # 何も鳴らしていなければ記録しない
+        p.beep(2)
+        expected = make_beeps(2, 24000)
+        out = streams[0].pull(expected.size)
+        self.assertEqual(list(out), list(expected))
+        self.assertEqual(p.last_sound_time, 5.0)
+
+    def test_make_beeps(self):
+        one, two = make_beeps(1, 24000), make_beeps(2, 24000)
+        self.assertEqual(one.size, int(24000 * settings.BEEP_SEC))
+        self.assertEqual(two.size, 2 * one.size + int(24000 * settings.BEEP_GAP_SEC))
+        self.assertGreater(np.abs(one).max(), 1000)
+        self.assertEqual(make_beeps(0, 24000).size, 0)
+
     def test_resample(self):
         self.assertEqual(resample(np.zeros(160, np.int16), 16000, 24000).size, 240)
 
@@ -636,7 +823,8 @@ class VoicevoxTest(unittest.TestCase):
 
     def test_announcer_caches_and_survives_missing_voicevox(self):
         played = []
-        player = SimpleNamespace(play=lambda s, r: played.append((list(s), r)))
+        beeps = []
+        player = SimpleNamespace(play=lambda s, r: played.append((list(s), r)), beep=beeps.append)
         calls = []
 
         class TTS:
@@ -656,6 +844,19 @@ class VoicevoxTest(unittest.TestCase):
             a._say("だめ")
         self.assertIn("VOICEVOX", a.error)
         self.assertEqual(len(played), 1)
+        self.assertEqual(beeps, [1])                 # VOICEVOX が使えないときは通知音
+
+    def test_announcer_without_voicevox_beeps(self):
+        beeps, played = [], []
+        player = SimpleNamespace(play=lambda s, r: played.append(s), beep=beeps.append)
+        a = Announcer(None, player)                  # --no-voicevox
+        a.prepare([settings.ANNOUNCE_LOST])          # 何もしない(スレッドも作らない)
+        a._say(settings.ANNOUNCE_LOST)
+        a._say(settings.ANNOUNCE_BACK)
+        self.assertEqual(beeps, [settings.ANNOUNCE_BEEPS[settings.ANNOUNCE_LOST],
+                                 settings.ANNOUNCE_BEEPS[settings.ANNOUNCE_BACK]])
+        self.assertEqual(played, [])
+        self.assertEqual(a.error, "")
 
 
 # ============================================================
@@ -707,7 +908,7 @@ class AutoMainTest(unittest.TestCase):
                              live=LiveStatus(state="つなぎ直し待ち", model="m"), last_heard="始めて",
                              last_reply="始めます", last_reply_latency=1.25, tts_error="VOICEVOX を使えません(x)")
         text = "\n".join(t for t, _ in auto_main.assistant_screen_lines(st))
-        self.assertIn("会話: 安全策", text)
+        self.assertIn("会話: [声は送っていません] 安全策", text)
         self.assertIn("接続が切れました", text)
         self.assertIn("返事まで 1.2 秒", text)
         self.assertIn("VOICEVOX を使えません", text)

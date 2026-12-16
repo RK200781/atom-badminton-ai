@@ -8,6 +8,7 @@ VOICEVOX(アプリまたはエンジン)を PC で起動しておく。インタ
     announcer.say("接続が切れました。")    # 別スレッドで作って鳴らす(作ってあればすぐ)
 
 VOICEVOX が起動していなくても例外にしない(error に理由を入れ、ログに出す。発射機の操作はそのまま)。
+そのときは代わりに短い通知音を鳴らす(回数は settings.ANNOUNCE_BEEPS)。tts=None(--no-voicevox)なら、いつも通知音。
 """
 
 import io
@@ -60,20 +61,23 @@ def read_wav_bytes(data: bytes):
 
 
 class Announcer:
-    def __init__(self, tts, player):
+    def __init__(self, tts, player, beeps=None):
         self.tts = tts
         self.player = player
+        self.beeps = settings.ANNOUNCE_BEEPS if beeps is None else beeps
         self._cache = {}
         self._lock = threading.Lock()
         self.error = ""
         self.last_text = ""
 
     def prepare(self, texts) -> None:
+        if self.tts is None:
+            return
         threading.Thread(target=self._prepare, args=(list(texts),), name="voicevox-prepare", daemon=True).start()
 
     def say(self, text: str) -> None:
         self.last_text = text
-        log.info("知らせ(VOICEVOX):「%s」", text)
+        log.info("知らせ(%s):「%s」", "VOICEVOX" if self.tts is not None else "通知音", text)
         threading.Thread(target=self._say, args=(text,), name="voicevox-say", daemon=True).start()
 
     def _prepare(self, texts) -> None:
@@ -82,9 +86,11 @@ class Announcer:
                 return      # 1 つ目で失敗したら、残りも作れない(起動していない)
 
     def _say(self, text: str) -> None:
-        voice = self._get(text)
+        voice = self._get(text) if self.tts is not None else None
         if voice is not None:
             self.player.play(*voice)
+        else:
+            self.player.beep(self.beeps.get(text, 1))
 
     def _get(self, text):
         with self._lock:

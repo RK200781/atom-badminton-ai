@@ -16,6 +16,10 @@
 すぐつなぎ直す(DISCONNECTED の planned=True。安全策への切り替えはしない)。
 長く話しても切れないよう、古い会話は自動で縮める(context window compression)。
 
+StickS3 の音声が届いていないときはつながない(Gemini は何も届かないと約 120 秒で切ってくるため)。
+音声が GEMINI_LIVE_IDLE_SEC 秒届かなければ自分から切り、IDLE のイベントを出して音声が戻るのを待つ。
+戻ったら ACTIVE を出してつなぎ直す(知らせはしない。声を送っていないことは画面に出す)。
+
 **API キーは、画面・ログ・イベントの文に出さない**(llm.redact で伏せ字にする)。
 """
 
@@ -41,6 +45,7 @@ STATE_NO_KEY = "キーなし"
 STATE_CONNECTING = "接続中"
 STATE_CONNECTED = "接続済み"
 STATE_WAITING = "つなぎ直し待ち"
+STATE_IDLE = "音声待ち"         # StickS3 の音声が届かないので、つながずに待っている(声は送っていない)
 
 # イベントの種類
 CONNECTED = "connected"
@@ -50,6 +55,8 @@ REPLY = "reply"                 # Gemini の返事(声が届き始めた、ま�
 TOOL = "tool"                   # start_launcher / stop_launcher が呼ばれた
 TURN_DONE = "turn_done"
 INTERRUPTED = "interrupted"     # 話しかけられて、返事を途中でやめた
+IDLE = "idle"                   # StickS3 の音声が届かないので、接続を切って待つ(予定どおり。安全策の知らせはしない)
+ACTIVE = "active"               # 音声が戻ったので、これからつなぐ
 
 # Gemini に渡す関数
 TOOL_START = "start_launcher"
@@ -128,7 +135,9 @@ class _PlannedEnd(Exception):
 class GeminiLive:
     def __init__(self, cfg: GeminiConfig, on_audio_out=None, on_interrupted=None, connect=None,
                  clock=time.monotonic, retry_sec=settings.GEMINI_LIVE_RETRY_SEC,
-                 connect_timeout_sec=settings.GEMINI_LIVE_CONNECT_TIMEOUT_SEC):
+                 connect_timeout_sec=settings.GEMINI_LIVE_CONNECT_TIMEOUT_SEC,
+                 idle_sec=settings.GEMINI_LIVE_IDLE_SEC, resume_sec=settings.GEMINI_LIVE_RESUME_SEC):
+        """idle_sec=None なら、音声が届いているかを見ずにつなぐ(テスト用)。"""
         self.cfg = cfg
         self._on_audio_out = on_audio_out
         self._on_interrupted = on_interrupted
@@ -136,6 +145,10 @@ class GeminiLive:
         self._clock = clock
         self._retry = tuple(retry_sec) or (1.0,)
         self._connect_timeout = connect_timeout_sec
+        self._idle_sec = idle_sec
+        self._resume_sec = resume_sec
+        self._last_audio = None     # 最後に StickS3 の音声を受け取った時刻(clock)
+        self._idle_drop = False
         self._events: "queue.Queue[LiveEvent]" = queue.Queue()
         self._lock = threading.Lock()
         self._thread = None
@@ -192,6 +205,11 @@ class GeminiLive:
     def connected(self) -> bool:
         return self._session is not None
 
+    @property
+    def sending(self) -> bool:
+        """今、声を Google に送っているか(つながっている間は、StickS3 の音声をすべて送る)。"""
+        return self._session is not None
+
     def events(self):
         while True:
             try:
@@ -207,6 +225,7 @@ class GeminiLive:
 
     def feed_audio(self, samples) -> None:
         """StickS3 の音(int16・16kHz)を送る。つながっていなければ捨てる。"""
+        self._last_audio = self._clock()
         loop, q = self._loop, self._audio_q
         if self._session is None or loop is None or q is None:
             return
@@ -271,6 +290,10 @@ class GeminiLive:
         self._stop_ev = asyncio.Event()
         failures = 0
         while not self._stopping:
+            if self._idle_sec is not None and not self._audio_recent(self._resume_sec):
+                await self._wait_for_audio()
+                if self._stopping:
+                    break
             self._set(state=STATE_CONNECTING)
             planned, reason = False, ""
             try:
@@ -283,6 +306,8 @@ class GeminiLive:
                     self._handle = None     # 続きの番号が原因かもしれないので、次は新しく始める
             if self._stopping:
                 break
+            if self._idle_drop:
+                continue        # 音声が止まったので自分から切った。上で音声が戻るのを待つ
             self._set(state=STATE_WAITING, connected_since=None, error="" if planned else reason)
             self._emit(DISCONNECTED, text=reason, planned=planned)
             if planned:
@@ -295,9 +320,36 @@ class GeminiLive:
             except asyncio.TimeoutError:
                 pass
 
+    def _audio_recent(self, within: float) -> bool:
+        last = self._last_audio
+        return last is not None and self._clock() - last < within
+
+    async def _wait_for_audio(self) -> None:
+        reason = f"StickS3 の音声が届かないので、Gemini Live にはつながずに待っています(声は送っていません)"
+        self._set(state=STATE_IDLE, connected_since=None)
+        log.info("%s。", reason)
+        self._emit(IDLE, text=reason)
+        while not self._stopping and not self._audio_recent(self._resume_sec):
+            try:
+                await asyncio.wait_for(self._stop_ev.wait(), 0.1)
+            except asyncio.TimeoutError:
+                pass
+        if not self._stopping:
+            log.info("StickS3 の音声が届いたので、Gemini Live につなぎます。")
+            self._emit(ACTIVE)
+
+    async def _idle_watch(self) -> None:
+        """つながっている間、StickS3 の音声が idle_sec 秒届かなければ切る。"""
+        while True:
+            await asyncio.sleep(min(1.0, self._idle_sec / 4))
+            if not self._audio_recent(self._idle_sec):
+                self._idle_drop = True
+                return
+
     async def _run_connection(self):
         """1 回つないで、切れるまで送受信する。(予定どおりか, 理由) を返す。つながらなければ例外。"""
         self._status_connections_changed = False
+        self._idle_drop = False
         self._drop_ev = asyncio.Event()
         self._drop_reason = ""
         cm = self._connect(self.cfg, build_live_config(self._handle))
@@ -318,12 +370,17 @@ class GeminiLive:
             tasks = {asyncio.ensure_future(self._send_loop(session)),
                      asyncio.ensure_future(self._recv_loop(session)),
                      asyncio.ensure_future(self._drop_ev.wait())}
+            if self._idle_sec is not None:
+                tasks.add(asyncio.ensure_future(self._idle_watch()))
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for t in pending:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
             if self._drop_ev.is_set():
                 return False, self._drop_reason or "切断"
+            if self._idle_drop:
+                log.info("StickS3 の音声が %.0f 秒届かないので、Gemini Live との接続を切ります。", self._idle_sec)
+                return True, "StickS3 の音声が届かない"
             for t in done:
                 e = t.exception()
                 if isinstance(e, _PlannedEnd):

@@ -5,6 +5,8 @@
     player.play_pcm16(data_bytes, 24000)    # Gemini の返事(届いた分から続けて鳴らす)
     player.play(samples_int16, rate)        # VOICEVOX
     player.clear()                          # 鳴らしている途中の声をやめる(Gemini が話を止めたとき)
+    player.beep(2)                          # 短い通知音を 2 回(VOICEVOX が使えないときの知らせ)
+    player.last_sound_time                  # 最後に音を鳴らした時刻(マイクが拾った声と区別するため)
     player.stop()
 
 スピーカーが使えなくても例外にしない(error に理由を入れ、音は捨てる。発射機の操作はそのまま)。
@@ -13,6 +15,7 @@
 import collections
 import logging
 import threading
+import time
 
 import numpy as np
 
@@ -35,8 +38,27 @@ def _default_stream(rate, device, callback):
     return sd.OutputStream(samplerate=rate, channels=1, dtype="int16", device=device, callback=callback)
 
 
+def make_beeps(count: int, rate: int, freq: float = settings.BEEP_FREQ_HZ, sec: float = settings.BEEP_SEC,
+               gap: float = settings.BEEP_GAP_SEC, volume: float = settings.BEEP_VOLUME) -> np.ndarray:
+    """短い通知音を count 回(言葉ではないので、マイクが拾っても Whisper の命令にならない)。"""
+    if count <= 0:
+        return np.zeros(0, np.int16)
+    n = int(rate * sec)
+    t = np.arange(n) / rate
+    fade = np.minimum(1.0, np.minimum(np.arange(n), np.arange(n)[::-1]) / max(1, int(rate * 0.01)))
+    tone = (np.sin(2 * np.pi * freq * t) * fade * volume * 32767).astype(np.int16)
+    silence = np.zeros(int(rate * gap), np.int16)
+    parts = []
+    for i in range(count):
+        parts.append(tone)
+        if i < count - 1:
+            parts.append(silence)
+    return np.concatenate(parts)
+
+
 class AudioPlayer:
-    def __init__(self, rate: int = settings.PLAYBACK_RATE, device=settings.PLAYBACK_DEVICE, stream_factory=None):
+    def __init__(self, rate: int = settings.PLAYBACK_RATE, device=settings.PLAYBACK_DEVICE, stream_factory=None,
+                 clock=time.monotonic):
         self.rate = rate
         self.device = device
         self._factory = stream_factory or _default_stream
@@ -44,6 +66,8 @@ class AudioPlayer:
         self._chunks = collections.deque()
         self._offset = 0            # 先頭の塊の、どこまで鳴らしたか
         self._stream = None
+        self._clock = clock
+        self.last_sound_time = None     # 最後に音を鳴らした時刻(clock。まだなら None)
         self.error = ""
 
     def start(self) -> bool:
@@ -74,6 +98,9 @@ class AudioPlayer:
         with self._lock:
             self._chunks.append(data)
 
+    def beep(self, count: int) -> None:
+        self.play(make_beeps(count, self.rate), self.rate)
+
     def play_pcm16(self, data: bytes, rate: int) -> None:
         self.play(np.frombuffer(data, "<i2"), rate)
 
@@ -100,5 +127,7 @@ class AudioPlayer:
                 if self._offset >= head.size:
                     self._chunks.popleft()
                     self._offset = 0
+        if filled > 0:
+            self.last_sound_time = self._clock()
         if filled < frames:
             out[filled:] = 0

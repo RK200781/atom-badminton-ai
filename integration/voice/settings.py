@@ -146,6 +146,16 @@ GEMINI_LIVE_SEND_MAX_PACKETS = 5        # 一度に送る音声のパケット�
 GEMINI_LIVE_AUDIO_QUEUE_MAX = 50        # 送る前に溜められるパケット数(約 1 秒。超えたら古いものから捨てる)
 GEMINI_LIVE_RETRY_SEC = (1.0, 2.0, 5.0, 10.0)   # つなぎ直すまでの待ち時間(失敗が続くほど長く。最後の値を繰り返す)
 GEMINI_LIVE_CONNECT_TIMEOUT_SEC = 10.0
+# StickS3 の音声がこの秒数届かなければ、Gemini Live との接続を自分から切って待つ(**仮の値**)。
+# Gemini は何も届かないと約 120 秒で(予告なしに)切ってくるので、それより短くする。
+GEMINI_LIVE_IDLE_SEC = 60.0
+# 待っている間、この秒数以内に音声が届いていれば、つなぎ直す
+GEMINI_LIVE_RESUME_SEC = 2.0
+# Gemini の start_launcher を受け付けるのは、StickS3 のマイクで声(区切りの音量以上)が見つかり、
+# それが PC のスピーカーが鳴り終わってからこの秒数より後のときだけ(**仮の値**)。
+# スピーカーの声(Gemini 自身の声)をマイクが拾ったのを、選手の声と取り違えないように。
+# 声からの遅れの上限は config.VOICE_START_MAX_LATENCY_SEC(Whisper のスタートと同じ)。
+GEMINI_START_ECHO_MARGIN_SEC = 0.3
 GEMINI_OUTPUT_RATE = 24000              # Gemini の返事の音声(16bit・モノラル)
 
 # ============================================================
@@ -168,9 +178,18 @@ LINK_MIN_TEXT_CHARS = 2
 VOICEVOX_URL = "http://127.0.0.1:50021"     # VOICEVOX(アプリまたはエンジン)を起動しておく
 VOICEVOX_SPEAKER = 3                        # 話者の番号(3 = ずんだもん ノーマル)
 VOICEVOX_TIMEOUT_SEC = 5.0
-ANNOUNCE_LOST = "接続が切れました。スタートとストップだけ使えます。"
+# 文に「スタート」「ストップ」を入れない(スピーカーの声をマイクが拾って、Whisper が命令と取り違えないように。
+# tests/test_voice_live.py で、voice/commands.py の classify() がコマンドと判定しないことを確かめている)
+ANNOUNCE_LOST = "接続が切れました。声の操作だけ使えます。"
 ANNOUNCE_BACK = "接続が戻りました。"
-ANNOUNCE_NO_CONNECT = "ジェミニにつながりません。スタートとストップだけ使えます。"
+ANNOUNCE_NO_CONNECT = "ジェミニにつながりません。声の操作だけ使えます。"
+
+# VOICEVOX が使えないとき(起動していない・--no-voicevox)は、代わりに短い通知音を鳴らす(voice/player.py)
+ANNOUNCE_BEEPS = {ANNOUNCE_LOST: 2, ANNOUNCE_BACK: 1, ANNOUNCE_NO_CONNECT: 2}     # 鳴らす回数
+BEEP_FREQ_HZ = 880.0
+BEEP_SEC = 0.15
+BEEP_GAP_SEC = 0.12
+BEEP_VOLUME = 0.3           # 0〜1
 
 # ============================================================
 # スピーカー(Gemini の返事と VOICEVOX の知らせを鳴らす。voice/player.py)

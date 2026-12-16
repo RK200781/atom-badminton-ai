@@ -385,7 +385,21 @@ git push
 - **最初は、シャトルを入れずに・強さ 1(弱)で**、「ストップ」で本当に止まるか、「スタート」で誤って動き出さないかを確かめる
   (音声テスト版で、プレー中の誤反応の数を先に確かめておくとよい)。
 
-#### Gemini Live と安全策(2026-12-09 に決めた方針)
+#### 起動のしかたと、何が動き何が外部に送られるか
+
+| 起動のしかた | Whisper のスタート・ストップ | Gemini Live との会話 | 接続の知らせ(VOICEVOX・通知音) | 外部(Google)に送るもの |
+|---|---|---|---|---|
+| 引数なし(API キーあり) | **ストップは常に使える**。スタートは安全策の間だけ(つながっている間は Gemini に任せる) | あり | 切れた・戻った・つながらないとき | StickS3 の音声(つながっている間だけ。StickS3 の音声が届かない間はつながない) |
+| 引数なし(API キーなし) | スタート・ストップとも使える | なし | なし | なし |
+| `--no-gemini-live` | スタート・ストップとも使える | なし | なし | なし |
+| `--no-voice` | なし(キー操作だけ) | なし | なし | なし |
+
+- Whisper は PC の中で動く(声を外に送らない)。VOICEVOX も PC の中(`127.0.0.1`)。
+- 起動時のログと、画面の「会話:」の行の先頭に、**声を Google に送っているか**(`[声を Google に送信中]`、`[声は送っていません]`、
+  `[声は外部に送っていません]`)が常に出る。
+- 発射の結果や映像、骨格は送らない(段階0の時点。送るのは Gemini Live との会話の音声だけ)。
+
+#### Gemini Live と安全策(2026-12-09 に決めた方針。2026-12-16 に安全策を足した)
 
 | | Gemini Live につながっている | 回線が悪い(安全策) |
 |---|---|---|
@@ -394,12 +408,29 @@ git push
 | ストップ | **Whisper が常に聞いている**(Gemini の `stop_launcher` でも止まる) | Whisper の「ストップ」 |
 
 - **切り替え**(`voice/link.py`。**秒数は仮の値**で、実測してから決める:GitHub issue #5):
-  - 接続が切れた・エラー → すぐ安全策。VOICEVOX で「接続が切れました。スタートとストップだけ使えます。」
+  - 接続が切れた・エラー → すぐ安全策。VOICEVOX で「接続が切れました。声の操作だけ使えます。」
   - Whisper が文を聞き取ったのに、話し終わってから **10 秒**(`LINK_NO_REPLY_SEC`)Gemini から何も来ない
     (聞き取りの文字起こしも返事も関数の呼び出しもない)→ 安全策にして、つなぎ直す
   - 安全策のあと、**10 秒**(`LINK_RECOVER_STABLE_SEC`)つながり続けたら Gemini Live に戻す。VOICEVOX で「接続が戻りました。」
   - Gemini 側が約 10 分ごとに接続を切る(GoAway)のは予定どおりなので、続きの番号ですぐつなぎ直す(切り替えない・知らせない)
-  - 起動してから 10 秒つながらなければ「ジェミニにつながりません。スタートとストップだけ使えます。」と 1 回知らせる
+  - 起動してから(または StickS3 の音声が戻ってから)10 秒つながらなければ「ジェミニにつながりません。声の操作だけ使えます。」と
+    1 回知らせる。その後つながったら、10 秒安定してから「接続が戻りました。」
+  - **StickS3 の音声が 60 秒(`GEMINI_LIVE_IDLE_SEC`、仮の値)届かなければ、自分から接続を切って待つ**(Gemini は何も届かないと
+    約 120 秒で予告なしに切ってくるため)。音声が戻ったらつなぎ直す。どちらも知らせない(ラケットを置いていただけなので)。
+    起動したときに StickS3 の音声が届いていなければ、届くまでつながない。画面には「音声待ち」と出る
+- **知らせの文に「スタート」「ストップ」を入れない**(スピーカーの声をラケットのマイクが拾っても、Whisper が命令と取り違えないように。
+  前の文は実際に「ストップ」と判定されていた)。3 つの文がコマンドにならないことはテストで確かめている。
+- **VOICEVOX が使えないとき**(起動していない、`--no-voicevox`)は、代わりに**短い通知音**を鳴らす:
+  切れた・つながらない = 2 回、戻った = 1 回(`ANNOUNCE_BEEPS`)。言葉ではないので Whisper の命令にはならない。
+  VOICEVOX は接続の知らせだけに使う(会話・声かけの代わりはしない)。
+- **Gemini の `start_launcher` は、StickS3 のマイクで選手の声が直前に見つかったときだけ受け付ける**(`voice/assistant.py` の
+  `gemini_start_refusal`)。受け付けないのは:
+  - マイクで声(区切りの音量以上)が一度も見つかっていない
+  - 最後の声から 3 秒(`config.VOICE_START_MAX_LATENCY_SEC`)より後
+  - 最後の声が、PC のスピーカーが鳴っていた時と重なる(鳴り終わってから 0.3 秒以内。`GEMINI_START_ECHO_MARGIN_SEC`、仮の値)。
+    Gemini 自身の声をマイクが拾って、それをきっかけに始まらないように
+  
+  理由は関数の結果として Gemini に返す(Gemini が「もう一度言ってください」などと伝える)。`stop_launcher` はいつでも受け付ける。
 - Gemini の指示でも、発射機がすることと受け付けない条件(カメラなし、声から 3 秒より遅い)は同じ。
   受け付けなかった理由は Gemini に返すので、Gemini が声で伝える。
 - 返事の中で「スタート」「ストップ」と言わないよう Gemini に指示してある
@@ -407,12 +438,34 @@ git push
 - **声は Google(Gemini)に送られる**(つながっている間、StickS3 の音声をそのまま送り続ける)。送りたくないときは `--no-gemini-live`。
 - 準備:
   - リポジトリ直下の `.env` に `GEMINI_API_KEY`(下の「Gemini の API キー」)。モデルは `GEMINI_LIVE_MODEL`(空なら `gemini-4-live`)
+    - モデル(2026-12-16 に確認):公式ドキュメント(https://aistudio.google.com/docs/live-api/capabilities 。
+      前の ai.google.dev/gemini-api/docs/live-guide はここに転送される)では `gemini-4-live` が今の安定版で推奨。
+      `gemini-3.8-live` は 1 つ前の世代(「Gemini 4 Live に移ることを勧める」)。どちらもこの API キーで使えることを、モデルの一覧で確かめた
+    - `gemini-4-live` に、この設定(言語 `ja-JP`、関数、文字起こし、続きの番号、会話の圧縮)でつながることは確かめた
+      (無音だけを送って。会話はまだ試していない)
   - **VOICEVOX**(アプリかエンジン)を PC で起動しておく(`http://127.0.0.1:50021`。話者は `VOICEVOX_SPEAKER`、既定 3)。
-    起動していなくても動く(知らせが鳴らないだけ。画面に赤字で出る)。知らせを止めるなら `--no-voicevox`
+    起動していなくても動く(知らせの代わりに通知音。画面に赤字で出る)。VOICEVOX を使わないなら `--no-voicevox`(いつも通知音)
   - PC のスピーカー(`sounddevice`。`requirements-voice.txt` に入っている)
 - 記録:`voice_logs/gemini_<セッション>.csv`(接続・切断・会話・関数・発射機の結果・切り替え・**返事までの秒数**。Git の管理外)。
   issue #5 の秒数を決めるときは、この「返事まで_秒」を使う。
-- 画面の「会話:」の行に、Gemini Live か安全策か(と理由)、返事までの秒数、最後の会話、VOICEVOX・スピーカーの問題が出る。
+- 画面の「会話:」の行に、声を Google に送っているか、Gemini Live か安全策か(と理由)、返事までの秒数、最後の会話、
+  VOICEVOX・スピーカーの問題が出る。
+- 声は PC の既定のスピーカーで鳴る(`voice/settings.py` の `PLAYBACK_DEVICE` で変えられる)。
+
+#### Gemini Live だけを試す(`gemini_live_check.py`。発射機・カメラ・StickS3 は使わない)
+
+```powershell
+python integration\gemini_live_check.py                          # PC のマイクで話す(Ctrl+C で終わり)
+python integration\gemini_live_check.py --wav hello.wav          # wav を 10 回送り、返事までの秒数の中央値と最大を出す
+python integration\gemini_live_check.py --wav hello.wav --repeat 3 --gap 6
+python integration\gemini_live_check.py --no-play                # 返事の声を鳴らさない
+python integration\gemini_live_check.py --model gemini-3.8-live  # モデルを変えて比べる
+```
+
+- 聞き取った文、返事(文字起こし)、返事までの秒数(話し終わり → 返事の声が届き始めるまで)、呼ばれた関数を表示する。
+- 関数が呼ばれても**発射機は動かさない**(「テストなので発射機は動かしません」と Gemini に返す)。
+- **マイクの音(または wav)は Google に送られる。** 記録は `voice_logs/gemini_check_<セッション>.csv`(Git の管理外)。
+- マイクとスピーカーを両方使うと、返事の声をマイクが拾うことがある。イヤホンを使うか `--no-play` にする。
 - 接続でエラーになるとき:画面とログの理由を見る。モデルが見つからない → `.env` の `GEMINI_LIVE_MODEL` を今のモデル名に。
   言語の指定が原因なら `voice/settings.py` の `GEMINI_LIVE_LANGUAGE` を空に。
 
@@ -479,7 +532,8 @@ python -m unittest discover -s integration/tests
 | `test_vision.py` | シャトルの距離・人の立ち位置の計算(元のスクリプトと同じ式か)、キャリブレーションの読み込み、CSV、カメラのスレッド(偽物の入力で)、実物の YOLO・MediaPipe(入っていれば) |
 | `test_voice.py` | 音声テスト版:コマンドの判定(表記ゆれ、スタートは厳しく・ストップは緩く、ストップ優先)、TCP の形式(分かれて届く・知らない種類を読み飛ばす)、UDP の形式(音声の見出し・長さ、IMU・ボタンの行)、連番(抜けを無音で埋める・大きな抜け・順番違い・重複・再起動)、時刻の一周、発話の区切り(合成した音で)、受信から判定までの通し(TCP と UDP、パケットを落とす・入れ替える、偽物の文字起こしで)、IMU とボタン、CSV・wav、Gemini のキー(.env・環境変数・キーなし・キーを出さないこと。通信は偽物) |
 | `test_voice_control.py` | 声で発射機を操作する部分:ストップで停止、スタートで止める前の強さに戻して自動狙い・自動発射オン、強さが未設定なら人を見つけたときに自動で決める(届く一番弱い強さ)、モーターの制御が止まっていたらスタートで再開(通信エラーの後のストップ → スタートも)、スタートを受け付けない条件(カメラなし・遅れすぎ)、偽物の発射機での通し、`--voice` の引数・画面、受信ポートが開けなくても止まらないこと |
-| `test_voice_live.py` | Gemini Live と安全策:切り替え(切断ですぐ・10 秒返事なし・10 秒安定で戻す・予定どおりの切断では切り替えない・一度もつながらない)、返事までの秒数、Gemini Live の接続(偽物の接続で:音声を送る・関数の呼び出しと結果・GoAway で続きからつなぎ直す・エラーでつなぎ直す・キーを出さない)、Whisper と Gemini の指示の振り分け(つながっている間はスタートを Gemini に任せ、ストップは常に Whisper)、VOICEVOX・スピーカー(偽物で。無くても止まらない)、`--voice` の引数・画面 |
+| `test_voice_live.py` | Gemini Live と安全策:知らせの文がコマンドにならないこと、VOICEVOX が無いときの通知音、Gemini のスタートは選手の声が直前にあるときだけ(声なし・古い声・スピーカーと重なる声は受け付けない。ストップはいつでも)、StickS3 の音声が届かないときは自分から切って待ち、戻ったらつなぎ直す(知らせない)、送信中かの表示、切り替え(切断ですぐ・10 秒返事なし・10 秒安定で戻す・予定どおりの切断では切り替えない・一度もつながらない)、返事までの秒数、Gemini Live の接続(偽物の接続で:音声を送る・関数の呼び出しと結果・GoAway で続きからつなぎ直す・エラーでつなぎ直す・キーを出さない)、Whisper と Gemini の指示の振り分け(つながっている間はスタートを Gemini に任せ、ストップは常に Whisper)、VOICEVOX・スピーカー(偽物で。無くても止まらない)、`--voice` の引数・画面 |
+| `test_gemini_live_check.py` | Gemini Live だけを試すスクリプト:返事までの秒数の測り方、関数が呼ばれても発射機を動かさない(断る)こと、記録、wav の読み込み |
 | `test_learning_report.py` | 学習の効果の確認:前の記録だけで学習すること(自分の結果を使わない)、自動版の学習と同じ値になること、学習で前後・左右の差が減ること、キー入力の一致率、CSV・グラフ、記録を書き換えないこと |
 | `test_privacy.py` | 映像・画像・音声、`secrets.h`、`.env`(API キー)が Git に入らないこと |
 
@@ -615,7 +669,8 @@ StickS3(マイク・IMU・ボタン) --Wi-Fi・UDP--> PC(Windows)
 | `voice/pipeline.py` | 上をキューでつないだもの(`VoicePipeline`) |
 | `voice/llm.py` | Gemini の API キーの読み込みと、つながるかの確認(`--check-gemini`) |
 | `voice/live.py`、`voice/link.py`、`voice/assistant.py` | Gemini Live との接続、Gemini Live と安全策の切り替え、それらと Whisper をまとめたもの(`auto_main.py` の音声で使う) |
-| `voice/tts.py`、`voice/player.py` | VOICEVOX の知らせ、PC のスピーカーで鳴らす |
+| `voice/tts.py`、`voice/player.py` | VOICEVOX の知らせ(使えないときは通知音)、PC のスピーカーで鳴らす |
+| `gemini_live_check.py` | Gemini Live だけを試す(発射機は動かさない。返事までの秒数を測る) |
 | `voice/records.py`、`voice/wav_io.py`、`voice/sender.py`、`voice/screen.py` | CSV・wav の記録、wav の読み書き、送信、日本語の画面(`main.py` の `Screen` のフォント部分をコピー) |
 | `sticks3/sticks3_voice/` | 別のファームウェア(TCP。`sticks3_voice.ino`、見本の `secrets.example.h`) |
 | `requirements-voice.txt` | 追加で必要なライブラリ(faster-whisper、google-genai、python-dotenv) |
@@ -959,10 +1014,10 @@ PC は今は音声以外の種類を読み飛ばす(画面に「音声以外を�
 - **UDP 版の受信は、実機ではまだ試していない**(開発した環境では、127.0.0.1 で合成した音・IMU を送って確かめただけ)。
   特に、実機の音声パケットが 1 秒に約 50 個届くか、抜け・順番違いがどのくらいあるか、IMU が約 100 個/秒届くか。
 - `--check-gemini` は、実際の Gemini にはまだつないでいない(テストでは偽物に差し替えている)。
-- **Gemini Live(`auto_main.py` の音声)は、本物にはまだつないでいない**(2026-12-09 時点。テストは偽物の接続だけ。
-  設定が google-genai 3.7.0 の型に合うことだけは確かめた)。特に、モデル名 `gemini-4-live` と言語 `ja-JP` が通るか、
+- **Gemini Live(`auto_main.py` の音声)は、本物と会話したことはまだない**。2026-12-16 に、`gemini-4-live` に今の設定
+  (言語 `ja-JP` を含む)でつながることだけ確かめた(google-genai 3.10.0、無音だけを送った)。まだ確かめていないのは、日本語で会話できるか、
   返事までの秒数(切り替えの 10 秒を決める。GitHub issue #5)、PC のスピーカーの声をラケットのマイクが拾わないか。
-- VOICEVOX の知らせと、PC のスピーカーで鳴らす部分も、実物ではまだ試していない。
+- VOICEVOX の知らせ、通知音、PC のスピーカーで鳴らす部分も、実物ではまだ試していない。
 - `sticks3_voice.ino`(TCP 版)は**コンパイルも実機での動作も、まだ確かめていない**(今の実機には別のファームウェアが入っている)。
 - ~~Windows で GPU(CUDA)を使えるか~~ → 2026-12-03 に確認済み。`venv_win`(torch 2.6.0+cu124)の `torch\lib` の DLL だけで、
   `large-v3-turbo` が CUDA(float16)で動いた(追加のインストールは不要)。

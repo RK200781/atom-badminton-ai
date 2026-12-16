@@ -164,11 +164,11 @@ def assistant_screen_lines(st):
     if st is None:
         return []
     if st.live is None:
-        return [(f"会話: {st.mode_label}  ― {st.reason}", GRAY)]
+        return [(f"会話: [{st.sending_label}] {st.mode_label}  ― {st.reason}", GRAY)]
     online = st.mode == "gemini"
     lat = "" if st.last_reply_latency is None else f"、返事まで {st.last_reply_latency:.1f} 秒"
-    lines = [(f"会話: {st.mode_label}(Gemini {st.live.state}{lat})" + ("" if online else f"  ― {st.reason}"),
-              GREEN if online else YELLOW)]
+    lines = [(f"会話: [{st.sending_label}] {st.mode_label}(Gemini {st.live.state}{lat})"
+              + ("" if online else f"  ― {st.reason}"), GREEN if online else YELLOW)]
     if st.last_heard or st.last_reply:
         lines.append((f"  聞き取り「{st.last_heard[-30:]}」→ 返事「{st.last_reply[-40:]}」", GRAY))
     if st.last_note:
@@ -249,9 +249,9 @@ def start_voice(args, session):
         if cfg.has_key:
             player = AudioPlayer()
             live = GeminiLive(cfg, on_audio_out=player.play_pcm16, on_interrupted=player.clear)
-            if not args.no_voicevox:
-                from voice.tts import Announcer, Voicevox
-                announcer = Announcer(Voicevox(), player)
+            from voice.tts import Announcer, Voicevox
+            # VOICEVOX が使えないとき・--no-voicevox のときは、知らせの代わりに通知音を鳴らす
+            announcer = Announcer(None if args.no_voicevox else Voicevox(), player)
             event_log = EventLog(voice_settings.LOG_DIR, session)
         else:
             log.warning("Gemini の API キーがないので、Gemini Live は使いません(Whisper のスタート・ストップだけ)。"
@@ -259,7 +259,8 @@ def start_voice(args, session):
     engine = WhisperEngine(model_name=args.voice_model or voice_settings.WHISPER_MODEL, device=args.voice_device)
     pipeline = VoicePipeline(engine=engine, device_id=args.voice_device_id, audio_port=args.voice_audio_port,
                              imu_port=args.voice_imu_port, audio_listener=live.feed_audio if live else None)
-    assistant = VoiceAssistant(pipeline, live=live, announcer=announcer, player=player, event_log=event_log)
+    assistant = VoiceAssistant(pipeline, live=live, announcer=announcer, player=player, event_log=event_log,
+                               start_max_latency_sec=config.VOICE_START_MAX_LATENCY_SEC)
     try:
         assistant.start()
     except OSError as e:
@@ -272,7 +273,10 @@ def start_voice(args, session):
     result_log = ResultLog(voice_settings.LOG_DIR, session)
     log.info("音声で操作できます(Whisper %s を準備中。認識結果: %s)。", engine.model_name, result_log.path)
     if live is not None:
-        log.info("Gemini Live(%s)に接続します。声は Google に送られます。記録: %s", live.cfg.live_model, event_log.path)
+        log.info("Gemini Live(%s)に接続します。つながっている間は、StickS3 の声を Google に送ります"
+                 "(送らないなら --no-gemini-live)。記録: %s", live.cfg.live_model, event_log.path)
+    else:
+        log.info("Gemini Live は使いません。声は外部に送りません(Whisper は PC の中で動きます)。")
     return assistant, result_log, event_log
 
 

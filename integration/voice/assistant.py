@@ -7,6 +7,9 @@
     ・回線が悪いとき(LinkMonitor が FALLBACK)は、Whisper で「スタート」「ストップ」だけ使える(会話の代わりはしない)
     ・切り替わったとき・戻ったときは VOICEVOX で知らせる
     ・Gemini の API キーがない・--no-gemini-live のときは、今までどおり Whisper のスタート・ストップだけ
+    ・Gemini の start_launcher は、StickS3 のマイクで選手の声が直前に見つかったときだけ受け付ける
+      (プログラムから送った文や、スピーカーから出た Gemini 自身の声をきっかけに発射が始まらないように)。
+      stop_launcher はいつでも受け付ける
 
 発射機のコードは import しない。メインループ(auto_main.py)で次のように使う:
 
@@ -24,7 +27,7 @@ from dataclasses import dataclass
 from . import settings
 from .commands import START, STOP, CommandResult
 from .link import FALLBACK, MODE_LABELS, ONLINE, LinkMonitor
-from .live import CONNECTED, DISCONNECTED, HEARD, INTERRUPTED, REPLY, TOOL, TURN_DONE, LiveStatus
+from .live import ACTIVE, CONNECTED, DISCONNECTED, HEARD, IDLE, INTERRUPTED, REPLY, TOOL, TURN_DONE, LiveStatus
 
 log = logging.getLogger("voice.assistant")
 
@@ -67,11 +70,37 @@ class AssistantStatus:
     tts_error: str = ""
     player_error: str = ""
     last_note: str = ""
+    sending: bool = False       # 今、声を Google に送っているか
+
+    @property
+    def sending_label(self) -> str:
+        if self.live is None:
+            return "声は外部に送っていません"
+        return "声を Google に送信中" if self.sending else "声は送っていません"
+
+
+def gemini_start_refusal(last_voice, last_sound, now: float, max_latency: float,
+                         echo_margin: float = settings.GEMINI_START_ECHO_MARGIN_SEC) -> str:
+    """Gemini の start_launcher を受け付けない理由("" なら受け付けてよい)。
+
+    last_voice:StickS3 のマイクで最後に声があった時刻(なければ None)
+    last_sound:PC のスピーカーで最後に音を鳴らした時刻(なければ None)
+    """
+    if last_voice is None:
+        return "選手の声を聞いていないので、始めません(声で「始めて」と言ってください)"
+    if now - last_voice > max_latency:
+        return (f"選手の声から {now - last_voice:.1f} 秒たっているので、始めません"
+                f"(上限 {max_latency:.0f} 秒。もう一度声で言ってください)")
+    if last_sound is not None and last_voice <= last_sound + echo_margin:
+        return "最後に聞こえた声がスピーカーの声と重なっていたので、始めません(もう一度声で言ってください)"
+    return ""
 
 
 class VoiceAssistant:
     def __init__(self, pipeline, live=None, monitor: LinkMonitor = None, announcer=None, player=None,
-                 event_log=None, clock=time.monotonic):
+                 event_log=None, clock=time.monotonic, start_max_latency_sec: float = 3.0):
+        """start_max_latency_sec:Gemini のスタートを受け付ける、選手の声からの秒数の上限
+        (auto_main.py は config.VOICE_START_MAX_LATENCY_SEC を渡す。Whisper のスタートと同じ)。"""
         self.pipeline = pipeline
         self.live = live
         self.monitor = monitor or LinkMonitor()
@@ -79,6 +108,7 @@ class VoiceAssistant:
         self.player = player
         self.event_log = event_log
         self._clock = clock
+        self.start_max_latency_sec = start_max_latency_sec
         self._heard = ""            # 今の会話の、聞き取った文(少しずつ届くのをつなげる)
         self._reply = ""
         self.last_heard = self.last_reply = self.last_note = ""
@@ -157,7 +187,8 @@ class VoiceAssistant:
             last_reply_latency=self.monitor.last_reply_latency,
             tts_error=getattr(self.announcer, "error", "") if self.announcer is not None else "",
             player_error=getattr(self.player, "error", "") if self.player is not None else "",
-            last_note=self.last_note)
+            last_note=self.last_note,
+            sending=self.uses_gemini and bool(getattr(self.live, "sending", False)))
 
     # ---- 内部 ----
 
@@ -169,6 +200,12 @@ class VoiceAssistant:
         if ev.kind == DISCONNECTED:
             self._log("切断", ("予定どおり(すぐつなぎ直す):" if ev.planned else "") + ev.text)
             return m.on_disconnected(ev.time, ev.text, ev.planned), None
+        if ev.kind == IDLE:
+            self._log("音声待ち", ev.text)
+            return m.on_idle(ev.time, ev.text), None
+        if ev.kind == ACTIVE:
+            self._log("音声待ち", "StickS3 の音声が届いたので、つなぎます")
+            return m.on_active(ev.time), None
         if ev.kind == HEARD:
             m.on_activity(ev.time)
             self._heard += ev.text
@@ -188,6 +225,15 @@ class VoiceAssistant:
                 self.live.send_tool_result(call, False, "その関数はありません")
                 return None, None
             last_voice = self.pipeline.last_voice_time()
+            if call.kind == START:
+                last_sound = getattr(self.player, "last_sound_time", None) if self.player is not None else None
+                refusal = gemini_start_refusal(last_voice, last_sound, ev.time, self.start_max_latency_sec)
+                if refusal:
+                    self._log("関数", f"{call.name} を受け付けなかった:{refusal}(聞き取り「{self._heard.strip()}」)")
+                    log.warning("Gemini の %s を受け付けませんでした:%s", call.name, refusal)
+                    self.last_note = f"Gemini のスタートを受け付けなかった:{refusal}"
+                    self.live.send_tool_result(call, False, refusal)
+                    return None, None
             latency = max(0.0, ev.time - last_voice) if last_voice is not None else 0.0
             text = self._heard.strip() or call.name
             cmd = VoiceCommand(command=CommandResult(call.kind, matched=call.name, method=METHOD_GEMINI),
