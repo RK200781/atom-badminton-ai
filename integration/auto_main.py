@@ -51,6 +51,7 @@ from camera import CameraError
 from feedback import HELP_TEXT
 from imu_sync import ImuSync
 from practice_log import PracticeLog
+from swing import SwingMonitor
 from session_video import SessionVideo
 from shots import ShotLog
 from speed_learn import SpeedLearnPlan
@@ -194,6 +195,40 @@ def imu_screen_line(st):
         extra += f"、抜け {st.lost}・再起動 {st.restarts}"
     return (f"IMU: 受信中 {st.rate:.0f}/秒  遅れの推定 {delay}(カメラ {config.CAMERA_LATENCY_SEC * 1000:.0f}ms){extra}",
             GREEN if st.settled else YELLOW)
+
+
+def swing_screen_line(mon, now: float):
+    """最後のスイングの角速度と、発射からの秒数(段階2。「ラケットの速さ」は出さない)。"""
+    if mon is None:
+        return ("スイング: 使っていません", GRAY)
+    s, m = mon.last_swing, mon.last_match
+    if s is None:
+        text = "スイング: まだありません"
+    else:
+        text = (f"スイング: 最後 {s.peak_gyro_dps:.0f}deg/s({now - s.peak_t:.0f} 秒前"
+                + ("、頭打ち" if s.clipped else "") + ")")
+    if m is not None:
+        text += (f"  #{m.shot_id}: 発射から {m.since_fire_sec:.2f} 秒" if m.swing is not None
+                 else f"  #{m.shot_id}: スイングなし({m.reason})")
+    return (text, WHITE)
+
+
+class EventFanout:
+    """AutoController.on_event を複数の先(練習の記録、スイングの結び付け)へ配る。壊れた先だけを外す。"""
+
+    def __init__(self):
+        self.listeners = []
+
+    def add(self, f) -> None:
+        self.listeners.append(f)
+
+    def __call__(self, kind, shot_id, text, t) -> None:
+        for f in list(self.listeners):
+            try:
+                f(kind, shot_id, text, t)
+            except Exception as e:
+                log.error("出来事を渡せませんでした(%s: %s)。この先には渡すのをやめます。", type(e).__name__, e)
+                self.listeners.remove(f)
 
 
 def start_practice_log(args, session):
@@ -392,6 +427,7 @@ def parse_args(argv=None):
     parser.add_argument("--speed-learn", nargs="?", type=int, const=config.SPEED_LEARN_SHOTS, default=None,
                         metavar="N", help="速度学習版:ドライブの角度のまま、強さ 1〜3 を N 発ずつ撃って"
                                           f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
+    parser.add_argument("--no-swing", action="store_true", help="IMU によるスイングの検出を使わない")
     parser.add_argument("--no-practice-log", action="store_true",
                         help="練習の記録(IMU と出来事。practice_logs/)を書かない")
     parser.add_argument("--practice-dir", type=Path, default=config.PRACTICE_LOG_DIR,
@@ -420,9 +456,11 @@ def main(argv=None) -> int:
         log.info("速度学習版です。M(自動狙い)と F(自動発射)か、声の「スタート」で始めます。"
                  "受け手は、画面の「目安」の距離あたりに立って、飛んできたシャトルを取ってください。")
     plog = start_practice_log(args, session)
+    events = EventFanout()
+    controller.on_event = events
     if plog is not None:
-        controller.on_event = plog.event
-    imu_sync = None
+        events.add(plog.event)
+    imu_sync = swing_mon = None
     console = ConsoleInput()
     voice = voice_log = gemini_log = None
     voice_control = VoiceControl(launcher, controller)
@@ -447,6 +485,9 @@ def main(argv=None) -> int:
             voice, voice_log, gemini_log = start_voice(args, session)
             if voice is not None:
                 imu_sync = ImuSync()    # IMU は音声と同じ受信(UDP 5001)で届く
+                if not args.no_swing:
+                    swing_mon = SwingMonitor(imu_sync.buffer)
+                    events.add(swing_mon.on_event)
         console.start()
         print(HELP_TEXT, flush=True)
         screen = AutoScreen()
@@ -480,13 +521,27 @@ def main(argv=None) -> int:
                             plog.imu(item)
                     except Exception as e:      # 時刻合わせの不具合で、発射機の操作を止めない
                         log.error("IMU の時刻合わせでエラー(%s: %s)。IMU を使うのをやめます。", type(e).__name__, e)
-                        imu_sync = None
+                        imu_sync = swing_mon = None
+                if swing_mon is not None:
+                    try:
+                        swings, matches = swing_mon.update(time.monotonic())
+                        if plog is not None:
+                            for ev in swings:
+                                plog.event("スイング", None, ev.describe(), ev.peak_t)
+                            for m in matches:
+                                plog.event("発射とスイング", m.shot_id, m.describe(), m.fire_t)
+                        for m in matches:
+                            log.info("%s", m.describe())
+                    except Exception as e:      # スイングの検出の不具合で、発射機の操作を止めない
+                        log.error("スイングの検出でエラー(%s: %s)。スイングの検出をやめます。", type(e).__name__, e)
+                        swing_mon = None
                 for _ in voice.pipeline.button_commands():
                     pass    # ボタンは操作に使わない方針(受信のログにだけ出る)
                 screen.voice_lines = voice_screen_lines(voice.pipeline.status(), voice_control, last_voice_result,
                                                         voice.status())
                 screen.voice_lines.append(imu_screen_line(
                     imu_sync.status(time.monotonic()) if imu_sync is not None else None))
+                screen.voice_lines.append(swing_screen_line(swing_mon, time.monotonic()))
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
             if camera_worker is not None:
                 frame = camera_worker.latest_frame()
