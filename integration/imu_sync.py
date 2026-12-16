@@ -177,11 +177,19 @@ class ImuSync:
         self.lost = 0
         self.out_of_order = 0
         self._last_seq = None
+        self._device = None     # 直前の IMU の装置ID(ラケットが切り替わったら、時刻合わせを作り直す)
         self._missing = collections.deque(maxlen=200)   # 抜けとして数えた連番(後から届いたら数え直す)
         self._last_pc = None
         self._recent = collections.deque()      # (pc_time, delay)
 
     def add(self, sample) -> CorrectedImu:
+        device = getattr(sample, "device_id", None)
+        if device != self._device:
+            if self._device is not None:    # 別の StickS3:時計も連番も続いていない
+                self.clock.restarts += 1
+                self.clock._reset()
+                self._last_seq = None
+            self._device = device
         restarts = self.clock.restarts
         t = self.clock.add(sample.stick_us, sample.pc_time)
         if self.clock.restarts != restarts:

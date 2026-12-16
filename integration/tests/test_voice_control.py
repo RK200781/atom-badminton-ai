@@ -301,7 +301,7 @@ class AutoMainVoiceTest(unittest.TestCase):
         self.assertFalse(auto_main.parse_args(["--no-voice"]).voice)
         args = auto_main.parse_args(["--voice", "--voice-model", "small", "--voice-device", "cpu"])
         self.assertEqual((args.voice, args.voice_model, args.voice_device, args.voice_device_id),
-                         (True, "small", "cpu", "RACKET2"))
+                         (True, "small", "cpu", "RACKET2,RACKET1"))
 
     def test_screen_lines(self):
         import datetime
@@ -309,7 +309,7 @@ class AutoMainVoiceTest(unittest.TestCase):
         from voice.udp_receiver import UdpReceiverStatus
         from voice.transcriber import TranscriberStatus
         vs = SimpleNamespace(receiver=UdpReceiverStatus(receiving=True, peer="192.168.11.8", audio_rate=50,
-                                                        device_id="RACKET2"),
+                                                        device_id="RACKET2,RACKET1", active_device="RACKET1"),
                              whisper=TranscriberStatus("準備完了", "m", "cuda", "", 0, 0, 0), segment_active=False)
         vc = VoiceControl(FakeLauncher(speed=2), FakeController())
         vc.observe(vc.launcher.status())
@@ -318,7 +318,7 @@ class AutoMainVoiceTest(unittest.TestCase):
         r.command = CommandResult(STOP, matched="ストップ")
         vc.handle(r, camera_ok=True)
         text = "\n".join(t for t, _ in auto_main.voice_screen_lines(vs, vc, r))
-        self.assertIn("受信中 192.168.11.8", text)
+        self.assertIn("受信中 RACKET1 192.168.11.8", text)
         self.assertIn("「ストップ」→ " + LABELS[STOP], text)
         self.assertIn("音声でストップ: 停止しました", text)
 
@@ -335,6 +335,70 @@ class AutoMainVoiceTest(unittest.TestCase):
         self.assertIsNone(assistant)    # 開けなくても例外にしない(発射機はキーで操作できる)
         self.assertIsNone(log_)
         self.assertIsNone(gemini_log)
+
+class RacketButtonTest(unittest.TestCase):
+    """発射機の画面の「ラケット切り替え」ボタンと T キー。"""
+
+    def make_voice(self, ids="RACKET2,RACKET1"):
+        from voice.udp_receiver import UdpReceiver
+        receiver = UdpReceiver(audio_port=0, imu_port=0, device_id=ids)
+        return SimpleNamespace(pipeline=SimpleNamespace(receiver=receiver)), receiver
+
+    def test_key_and_click_toggle(self):
+        import auto_main
+        voice, r = self.make_voice()
+        self.assertFalse(auto_main.handle_racket_key(voice, ord("x")))
+        self.assertFalse(auto_main.handle_racket_key(voice, -1))
+        self.assertTrue(auto_main.handle_racket_key(voice, ord("T")))
+        self.assertEqual(r.selected, "RACKET2")
+        self.assertTrue(auto_main.handle_racket_key(voice, -1, clicked=True))
+        self.assertEqual(r.selected, "RACKET1")
+        self.assertTrue(auto_main.handle_racket_key(voice, ord("t")))
+        self.assertEqual(r.selected, "RACKET2")
+
+    def test_without_voice_or_single_device(self):
+        import auto_main
+        self.assertTrue(auto_main.handle_racket_key(None, ord("t")))     # 何もしないが、キーは使ったことにする
+        self.assertEqual(auto_main.racket_screen_state(None)[1], False)
+        voice, r = self.make_voice("RACKET1")
+        self.assertTrue(auto_main.handle_racket_key(voice, ord("t")))
+        self.assertIsNone(r.selected)
+        text, enabled = auto_main.racket_screen_state(voice)
+        self.assertFalse(enabled)
+        self.assertIn("切り替え先なし", text)
+
+    def test_screen_state_and_button(self):
+        import cv2
+        import auto_main
+        voice, r = self.make_voice()
+        text, enabled = auto_main.racket_screen_state(voice)
+        self.assertTrue(enabled)
+        self.assertIn("自動", text)
+        r.select_device("RACKET1")
+        self.assertIn("RACKET1(選択)", auto_main.racket_screen_state(voice)[0])
+        screen = auto_main.AutoScreen()
+        x0, y0, x1, y1 = screen.RACKET_BUTTON
+        screen.on_mouse(cv2.EVENT_LBUTTONDOWN, x1 + 50, y0 + 5)
+        self.assertFalse(screen.racket_clicked)
+        screen.on_mouse(cv2.EVENT_MOUSEMOVE, x0 + 5, y0 + 5)
+        self.assertFalse(screen.racket_clicked)
+        screen.on_mouse(cv2.EVENT_LBUTTONDOWN, x0 + 5, y0 + 5)
+        self.assertTrue(screen.racket_clicked)
+
+    def test_render_adds_button_bar(self):
+        from unittest import mock
+        import numpy as np
+        import auto_main
+        import main as manual
+        screen = auto_main.AutoScreen()
+        body = np.full((screen.HEIGHT, screen.WIDTH, 3), 30, np.uint8)
+        with mock.patch.object(manual.Screen, "render", return_value=body):
+            img = screen.render(None, None, [], True)
+        self.assertEqual(img.shape, (1060, screen.WIDTH, 3))      # 帯を足しても高さは前と同じ
+        x0, y0, x1, y1 = screen.RACKET_BUTTON
+        self.assertLess(y1, screen.BAR)
+        self.assertFalse((img[y0 + 2, x0 + 2] == 45).all())       # ボタンが描かれている
+
 
 if __name__ == "__main__":
     unittest.main()

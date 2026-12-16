@@ -178,5 +178,28 @@ class ImuSyncTest(unittest.TestCase):
         self.assertGreater(config.IMU_BUFFER_SEC, 5.0)
 
 
+class ImuSyncDeviceSwitchTest(unittest.TestCase):
+    def test_switching_racket_rebuilds_clock(self):
+        """RACKET2 → RACKET1 に切り替わったら、時刻合わせと連番を作り直す(時計が 0.3 秒遅れていても引きずらない)。"""
+        sync = ImuSync()
+        for s, _ in stream(200, start_us=0, pc_start=1000.0):
+            sync.add(s)
+        restarts = sync.clock.restarts
+        other = stream(200, start_us=1_700_000, pc_start=1002.0, seq_start=5000)   # 別の時計(0.3 秒遅れ)・別の連番
+        for s, _ in other:
+            s.device_id = "RACKET1"
+        items = [sync.add(s) for s, _ in other]
+        self.assertEqual(sync.clock.restarts, restarts + 1)
+        self.assertEqual(sync.lost, 0)              # 連番が飛んだのを抜けと数えない
+        for item, (_, true_t) in zip(items, other):
+            self.assertAlmostEqual(item.t, true_t, delta=0.01)
+
+    def test_same_racket_does_not_restart(self):
+        sync = ImuSync()
+        for s, _ in stream(300):
+            sync.add(s)
+        self.assertEqual(sync.clock.restarts, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

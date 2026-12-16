@@ -23,6 +23,8 @@
     N        画面に出ているメニューを選ぶ(始めるのは F キー・M キー・「スタート」。球数に達したら自動発射はオフ)
     B        メニューをやめる
     E        練習のまとめ:集計の数字から、2 文以内のアドバイス(Gemini Live。使えなければ決まった形の一言)
+    T        ラケット(StickS3)を RACKET1 ⇔ RACKET2 に切り替える(画面の上の「ラケット切り替え」ボタンを押しても同じ。
+             押すまでは、先に届いた方を使う。押した後は、選んだ方だけを使う)
     J/K/L    直前の発射を打ち返せたか:打ち返した / 空振り / 振らなかった(自動の判定より優先。段階3)
 W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。スペース(停止)で自動狙い・自動発射とも切れる。
 
@@ -49,6 +51,7 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 import config
 import main as manual
@@ -111,13 +114,45 @@ class ConsoleInput:
 # ============================================================
 
 class AutoScreen(manual.Screen):
-    HEIGHT = 1060
+    BAR = 48                        # 上の帯(ボタン)の高さ
+    HEIGHT = 1060 - BAR             # 帯の下の文字の部分(帯と合わせて 1060)
+    RACKET_BUTTON = (16, 8, 236, 40)    # 「ラケット切り替え」ボタン(x0, y0, x1, y1。帯の中の位置 = 画面の位置)
 
     def __init__(self):
         super().__init__()
         self.auto: AutoStatus = None
         self.voice_lines = None     # --voice のときの表示((文字, 色) のリスト)
         self.menu_lines = []        # 練習メニュー(段階6)
+        self.racket_text = "ラケット: 音声・IMU を使っていません"
+        self.racket_enabled = False     # 切り替えられるか(UDP で受信しているとき)
+        self.racket_clicked = False     # ボタンが押された(メインのループで処理して False に戻す)
+
+    def on_mouse(self, event, x, y, flags=0, param=None) -> None:
+        """cv2.setMouseCallback 用。ボタンの中で左クリックされたら racket_clicked を立てる。"""
+        x0, y0, x1, y1 = self.RACKET_BUTTON
+        if event == cv2.EVENT_LBUTTONDOWN and x0 <= x <= x1 and y0 <= y <= y1:
+            self.racket_clicked = True
+
+    def render(self, status, camera, messages, mock):
+        body = super().render(status, camera, messages, mock)
+        bar = np.full((self.BAR, self.WIDTH, 3), 45, np.uint8)
+        x0, y0, x1, y1 = self.RACKET_BUTTON
+        cv2.rectangle(bar, (x0, y0), (x1, y1), (90, 70, 40) if self.racket_enabled else (60, 60, 60), -1)
+        cv2.rectangle(bar, (x0, y0), (x1, y1), WHITE if self.racket_enabled else GRAY, 1)
+        label, color = "ラケット切り替え (T)", WHITE if self.racket_enabled else GRAY
+        state_color = GREEN if self.racket_enabled else GRAY
+        if self._font is None:
+            cv2.putText(bar, "RACKET (T)", (x0 + 10, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 1)
+            cv2.putText(bar, self.racket_text.encode("ascii", "replace").decode(), (x1 + 16, y1 - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, state_color, 1)
+        else:
+            from PIL import Image, ImageDraw
+            pil = Image.fromarray(bar)
+            draw = ImageDraw.Draw(pil)
+            draw.text((x0 + 12, y0 + 5), label, font=self._font, fill=color)
+            draw.text((x1 + 16, y0 + 5), self.racket_text, font=self._font, fill=state_color)
+            bar = np.asarray(pil)
+        return np.vstack([bar, body])
 
     def _footer_lines(self):
         voice = [] if self.voice_lines is None else [
@@ -129,6 +164,7 @@ class AutoScreen(manual.Screen):
             ("1:発射  2/3/4:強さ 弱/中/強  5:ローラー停止  W/S:pitch -/+  A/D:yaw -/+", GRAY),
             ("スペース:停止  R:モーター再開  Q:終了   結果はターミナルに入力(help で例)", GRAY),
             ("J/K/L:打ち返した/空振り/振らなかった  P:メニューを頼む N:選ぶ B:やめる  E:練習のまとめ", GRAY),
+            ("T:ラケット切り替え(RACKET1 ⇔ RACKET2。上のボタンでも)", GRAY),
         ]
 
     def _build_lines(self, s, mock):
@@ -293,6 +329,47 @@ def make_summary_fn(controller, get_rally, swing_dps, get_form):
     return build
 
 
+RACKET_KEY = "t"
+
+
+def racket_receiver(voice):
+    """ラケットを切り替えられる受信(UDP)。音声を使っていない・TCP のときは None。"""
+    receiver = getattr(getattr(voice, "pipeline", None), "receiver", None)
+    return receiver if hasattr(receiver, "select_device") else None
+
+
+def racket_screen_state(voice):
+    """上の帯に出す (文, 切り替えられるか)。"""
+    receiver = racket_receiver(voice)
+    if receiver is None:
+        return "ラケット: 音声・IMU を使っていません", False
+    rs = receiver.status()
+    using = rs.active_device if rs.receiving or rs.imu_receiving else ""
+    if rs.selected_device:
+        text = f"ラケット: {rs.selected_device}(選択)" + ("  受信中" if using else "  届いていません")
+    else:
+        text = "ラケット: 自動(先に届いた方)" + (f"  {using} を受信中" if using else "  届いていません")
+    if len(receiver.choices) < 2:
+        text += "(切り替え先なし)"
+    return text, len(receiver.choices) >= 2
+
+
+def handle_racket_key(voice, key: int, clicked: bool = False) -> bool:
+    """T キーかボタンなら、ラケットを次の方に切り替えて True。"""
+    if not clicked and (key < 0 or key == 255 or chr(key & 0xFF).lower() != RACKET_KEY):
+        return False
+    receiver = racket_receiver(voice)
+    if receiver is None:
+        log.warning("ラケットを切り替えられません(音声・IMU を使っていません。--no-voice のときや、受信を始められなかったとき)。")
+        return True
+    if len(receiver.choices) < 2:
+        log.warning("切り替え先のラケットがありません(受け付けるのは %s だけ。--voice-device-id で 2 つ指定する)。",
+                    ",".join(receiver.choices))
+        return True
+    receiver.select_device(receiver.next_device())
+    return True
+
+
 def handle_menu_key(planner, controller, key: int, now: float) -> bool:
     """P/N/B/E なら処理して True。発射機は動かさない(メニューを選んでも、自動発射は始まらない)。"""
     if planner is None or key < 0 or key == 255:
@@ -450,7 +527,8 @@ def voice_screen_lines(vs, control: VoiceControl, last_result, assistant_status=
     rs, ws = vs.receiver, vs.whisper
     if rs.receiving:
         problems = rs.filled_packets + rs.big_gaps + rs.restarts
-        recv = f"受信中 {rs.peer}({rs.audio_rate:.0f}/秒" + (f"、抜け {rs.filled_packets}" if problems else "") + ")"
+        who = f"{rs.active_device} " if rs.active_device else ""
+        recv = f"受信中 {who}{rs.peer}({rs.audio_rate:.0f}/秒" + (f"、抜け {rs.filled_packets}" if problems else "") + ")"
     else:
         recv = f"受信なし(UDP {rs.audio_port}、装置 {rs.device_id})"
     speak = "  話しています…" if vs.segment_active else ""
@@ -603,7 +681,8 @@ def parse_args(argv=None):
     parser.add_argument("--voice-model", default=None, help="--voice の Whisper のモデル(既定 large-v3-turbo)")
     parser.add_argument("--voice-device", default="auto", choices=["auto", "cuda", "cpu"],
                         help="--voice の Whisper を動かす装置(既定 auto)")
-    parser.add_argument("--voice-device-id", default="RACKET2", help="--voice で受け付ける StickS3 の装置ID")
+    parser.add_argument("--voice-device-id", default="RACKET2,RACKET1",
+                        help="--voice で受け付ける StickS3 の装置ID(カンマ区切り。使うのは届いている 1 本ずつ)")
     parser.add_argument("--voice-audio-port", type=int, default=5004, help="--voice の音声の UDP ポート")
     parser.add_argument("--voice-imu-port", type=int, default=5001, help="--voice の IMU・ボタンの UDP ポート")
     parser.add_argument("--no-gemini-live", action="store_true",
@@ -705,6 +784,7 @@ def main(argv=None) -> int:
         screen = AutoScreen()
         cv2.namedWindow(config.WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
         cv2.moveWindow(config.WINDOW_NAME, *config.WINDOW_POSITION)
+        cv2.setMouseCallback(config.WINDOW_NAME, screen.on_mouse)
         while True:
             camera_status = camera_worker.status() if camera_worker is not None else camera_note
             person = camera_status.person if camera_worker is not None else None
@@ -804,6 +884,7 @@ def main(argv=None) -> int:
                 except Exception as e:      # 判定の不具合で、発射機の操作を止めない
                     log.error("打ち返せたかの判定でエラー(%s: %s)。判定をやめます。", type(e).__name__, e)
                     rally = None
+            screen.racket_text, screen.racket_enabled = racket_screen_state(voice)
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
             if camera_worker is not None:
                 frame = camera_worker.latest_frame()
@@ -816,6 +897,9 @@ def main(argv=None) -> int:
                 except Exception as e:      # 声かけの不具合で、発射機の操作・会話を止めない
                     log.error("声かけでエラー(%s: %s)。声かけをやめます。", type(e).__name__, e)
                     coach = None
+            clicked, screen.racket_clicked = screen.racket_clicked, False
+            if handle_racket_key(voice, key, clicked) and not clicked:
+                continue
             if handle_menu_key(planner, controller, key, time.monotonic()):
                 continue
             if handle_rally_key(rally, key, plog):

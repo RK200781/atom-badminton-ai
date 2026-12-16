@@ -8,6 +8,10 @@ TCP 版(receiver.py の AudioReceiver)と同じ形で、後ろの部品に渡す
     on_imu(ImuSample)、on_button(ButtonCommand)
 
 UDP には接続がないので、最後のパケットから UDP_ALIVE_SEC 以内なら「受信中」とみなす。
+
+装置ID は複数受け付けられる(device_id="RACKET2,RACKET1")。使うのは 1 本ずつ:最初に届いた装置に合わせ、
+その装置のパケット(音声・IMU)が UDP_ALIVE_SEC 届かなくなったら、次に届いた受け付ける装置に切り替える。
+select_device("RACKET1") で 1 本に決めることもできる(発射機の画面のボタン・T キー。それ以降は自動で切り替えない)。
 """
 
 import collections
@@ -36,7 +40,10 @@ class UdpReceiverStatus:
     listening: bool = False
     audio_port: int = 0
     imu_port: int = 0
-    device_id: str = ""
+    device_id: str = ""             # 受け付ける装置ID(カンマ区切り)
+    active_device: str = ""         # 今使っている装置ID(まだ届いていなければ "")
+    selected_device: str = ""       # select_device で決めた装置ID(決めていなければ "" = 先に届いた方を使う)
+    device_switches: int = 0        # 使う装置を切り替えた回数
     receiving: bool = False         # 音声が最後のパケットから UDP_ALIVE_SEC 以内に届いている
     peer: str = ""                  # 送信元の IP
     last_packet_time: float = None  # 音声(monotonic)
@@ -50,7 +57,7 @@ class UdpReceiverStatus:
     restarts: int = 0               # 連番が大きく戻った(StickS3 の再起動)回数
     dropped_old: int = 0            # 順番違い・重複で捨てた数
     bad_packets: int = 0            # 形式が合わずに捨てた数(音声・IMU の行)
-    other_device_packets: int = 0   # ほかの装置ID なので捨てた数
+    other_device_packets: int = 0   # ほかの装置ID(受け付けるが今は使っていない装置も)なので捨てた数
     other_devices: tuple = ()
     stick_us: int = None            # 直前の音声の StickS3 の時刻(一周を直した値)
     imu_receiving: bool = False
@@ -72,21 +79,39 @@ class UdpReceiverStatus:
         return self.audio_port
 
 
+def parse_device_ids(value) -> tuple:
+    """"RACKET2,RACKET1" や ["RACKET2", "RACKET1"] → ("RACKET2", "RACKET1")(空・重複は除く)。"""
+    parts = value.split(",") if isinstance(value, str) else list(value)
+    ids = []
+    for v in parts:
+        v = str(v).strip()
+        if v and v not in ids:
+            ids.append(v)
+    if not ids:
+        raise ValueError("受け付ける装置ID がありません")
+    return tuple(ids)
+
+
 class UdpReceiver:
     def __init__(self, audio_port: int = settings.UDP_AUDIO_PORT, imu_port: int = settings.UDP_IMU_PORT,
-                 host: str = settings.UDP_LISTEN_HOST, device_id: str = settings.DEVICE_ID,
+                 host: str = settings.UDP_LISTEN_HOST, device_id=settings.DEVICE_IDS,
                  on_audio=None, on_reset=None, on_fill=None, on_imu=None, on_button=None,
                  alive_sec: float = settings.UDP_ALIVE_SEC, tracker: SequenceTracker = None):
         self._host = host
         self._audio_port, self._imu_port = audio_port, imu_port
-        self.device_id = device_id
+        self.device_ids = parse_device_ids(device_id)
+        self.choices = self.device_ids  # 切り替えられる装置ID(select_device で選べるもの)
+        self.selected = None
+        self.device_id = ",".join(self.device_ids)
+        self._active = None             # 今使っている装置ID
+        self._active_last = None        # その装置から最後に届いた時刻(音声・IMU・ボタン)
         self._on_audio, self._on_reset, self._on_fill = on_audio, on_reset, on_fill
         self._on_imu, self._on_button = on_imu, on_button
         self._alive = alive_sec
         self._tracker = tracker or SequenceTracker(alive_sec=alive_sec)
         self._time = Unwrapper()
         self._lock = threading.Lock()
-        self._status = UdpReceiverStatus(audio_port=audio_port, imu_port=imu_port, device_id=device_id)
+        self._status = UdpReceiverStatus(audio_port=audio_port, imu_port=imu_port, device_id=self.device_id)
         self._audio_times = collections.deque()
         self._imu_times = collections.deque()
         self._other = set()
@@ -127,6 +152,34 @@ class UdpReceiver:
         self._thread.start()
         log.info("StickS3 からの UDP を待っています(音声 %d 番、IMU・ボタン %d 番、装置ID %s)。",
                  self._audio_port, self._imu_port, self.device_id)
+
+    def select_device(self, device_id: str) -> None:
+        """使う装置を 1 本に決める(ほかの装置のパケットは捨てる)。別のスレッドから呼んでよい。"""
+        if device_id not in self.choices:
+            raise ValueError(f"{device_id} は受け付ける装置ID({','.join(self.choices)})にありません")
+        with self._lock:
+            old = self._active
+            self.device_ids = (device_id,)
+            self.device_id = self.selected = device_id
+            self._status.device_id = self._status.selected_device = device_id
+            self._other.clear()     # 捨てる理由が変わったので、ログに出し直す
+            changed = old is not None and old != device_id
+            if old != device_id:
+                # 次に届いた device_id のパケットから使い始める(連番・時刻は _accept_device で数え直す)
+                self._active = self._active_last = None
+                self._status.active_device = ""
+            if changed:
+                self._status.device_switches += 1
+        log.info("StickS3 を「%s」に決めました(ボタン・T キー)。", device_id)
+        if changed:
+            self._call(self._on_reset, f"StickS3 を {device_id} に切り替えた")
+
+    def next_device(self) -> str:
+        """切り替えボタンで次に選ぶ装置ID(今決めている・使っている装置の次)。"""
+        with self._lock:
+            cur = self.selected or self._active
+        i = self.choices.index(cur) if cur in self.choices else -1
+        return self.choices[(i + 1) % len(self.choices)]
 
     def _open(self, port: int) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -221,8 +274,7 @@ class UdpReceiver:
             with self._lock:
                 self._status.bad_packets += 1
             return
-        if p.device_id != self.device_id:
-            self._count_other(p.device_id)
+        if not self._accept_device(p.device_id, now):
             return
         with self._lock:
             decision = self._tracker.check(p.seq, now)
@@ -262,8 +314,7 @@ class UdpReceiver:
                 self._status.bad_packets += bad
         wall = time.time()
         for item in items:
-            if item.device_id != self.device_id:
-                self._count_other(item.device_id)
+            if not self._accept_device(item.device_id, now):
                 continue
             item.pc_time, item.wall_time = now, wall
             if isinstance(item, ImuSample):
@@ -285,15 +336,49 @@ class UdpReceiver:
                 log.info("ボタンのコマンド:%s(%s、装置ID %s。音声の判定とは別)", item.command, addr[0], item.device_id)
                 self._call(self._on_button, item)
 
-    def _count_other(self, device_id: str) -> None:
+    def _accept_device(self, device_id: str, now: float) -> bool:
+        """このパケットを使うか。受け付ける装置ID でも、別の装置を使っている間は捨てる(1 本ずつ)。"""
+        with self._lock:
+            if device_id == self._active:
+                self._active_last = now
+                return True
+            accepted = device_id in self.device_ids
+            idle = self._active is None or self._active_last is None or now - self._active_last > self._alive
+            if accepted and idle:
+                old = self._active
+                self._active, self._active_last = device_id, now
+                self._status.active_device = device_id
+                if old is not None:
+                    self._status.device_switches += 1
+                # 別の装置の連番・時刻は続いていないので、最初から数え直す
+                self._tracker.last_seq = self._tracker.last_time = None
+                self._time.reset()
+                self._was_receiving = self._imu_was_receiving = False
+        if accepted and idle:
+            if old is None:
+                log.info("StickS3「%s」を使います(受け付ける装置ID: %s)。", device_id, self.device_id)
+            else:
+                log.warning("StickS3 を「%s」から「%s」に切り替えました(「%s」が %.0f 秒以上届いていない)。",
+                            old, device_id, old, self._alive)
+                self._call(self._on_reset, f"StickS3 を {device_id} に切り替えた")
+            return True
+        self._count_other(device_id, accepted)
+        return False
+
+    def _count_other(self, device_id: str, accepted: bool = False) -> None:
         with self._lock:
             self._status.other_device_packets += 1
             new = device_id not in self._other
             if len(self._other) < 20:
                 self._other.add(device_id)
+            active = self._active
         if new:
-            log.warning("ほかの装置ID「%s」のパケットが届きました(受け付けるのは %s だけ。数えて捨てます)。",
-                        device_id, self.device_id)
+            if accepted:
+                log.warning("「%s」からも届いていますが、今は「%s」を使っています(1 本ずつ。「%s」が止まったら切り替えます)。",
+                            device_id, active, active)
+            else:
+                log.warning("ほかの装置ID「%s」のパケットが届きました(受け付けるのは %s だけ。数えて捨てます)。",
+                            device_id, self.device_id)
 
     def _check_alive(self, now) -> None:
         with self._lock:
