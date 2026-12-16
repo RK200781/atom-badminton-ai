@@ -332,6 +332,7 @@ class PoseDetector:
             num_poses=1,
         )
         self._landmarker = mp_vision.PoseLandmarker.create_from_options(options)
+        self.last_world_landmarks = None
         log.info("MediaPipe Pose を準備しました: %s", model_path)
 
     def detect(self, frame, timestamp_ms: int):
@@ -339,6 +340,9 @@ class PoseDetector:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
         result = self._landmarker.detect_for_video(image, timestamp_ms)
+        # 段階5:フォームの角度用に、3 次元の骨格(腰の中心が原点、メートル)も残す。立ち位置の計算には使わない
+        world = getattr(result, "pose_world_landmarks", None)
+        self.last_world_landmarks = world[0] if world else None
         return result.pose_landmarks[0] if result.pose_landmarks else None
 
     def draw(self, frame, landmarks) -> None:
