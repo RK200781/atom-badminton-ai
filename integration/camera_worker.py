@@ -21,6 +21,7 @@ import cv2
 
 import config
 from camera import Intrinsics
+from form import FormFrame, joint_angles
 from imu_sync import camera_capture_time
 from rally_result import PersonPoint, ShuttlePoint
 from records import CsvRecorder
@@ -117,6 +118,10 @@ class CameraWorker:
         track_len = int(config.CAMERA_TRACK_SEC * config.CAMERA_FPS) + 1
         self._shuttle_points = collections.deque(maxlen=track_len)
         self._person_points = collections.deque(maxlen=track_len)
+        self._form_frames = collections.deque(maxlen=track_len)     # 段階5:関節の角度(FormFrame)
+        self.form_hand = config.FORM_DOMINANT_ARM                   # 利き腕(auto_main の --hand)
+        self.form_enabled = True
+        self._form_error_logged = False
         self._pose_calls = 0
 
     # ---- main.py から使う ---------------------------------------------------
@@ -138,6 +143,26 @@ class CameraWorker:
         """撮った時刻が t0〜t1 の、人の両肩の中点(PersonPoint。時刻の順)。"""
         with self._lock:
             return [p for p in self._person_points if t0 <= p.t <= t1]
+
+    def _add_form_frame(self, t: float) -> None:
+        """3 次元の骨格から関節の角度を出して残す。失敗してもカメラの処理は止めない(フォームだけやめる)。"""
+        try:
+            world = getattr(self._pose_detector, "last_world_landmarks", None)
+            angles = joint_angles(world, self.form_hand)
+        except Exception as e:
+            if not self._form_error_logged:
+                log.error("関節の角度を出せませんでした(%s: %s)。フォームの評価をやめます。", type(e).__name__, e)
+                self._form_error_logged = True
+            self.form_enabled = False
+            return
+        if angles:
+            with self._lock:
+                self._form_frames.append(FormFrame(t, angles))
+
+    def form_frames(self, t0: float, t1: float):
+        """撮った時刻が t0〜t1 の、関節の角度(FormFrame。時刻の順)。"""
+        with self._lock:
+            return [f for f in self._form_frames if t0 <= f.t <= t1]
 
     def latest_frame(self):
         with self._lock:
@@ -291,6 +316,8 @@ class CameraWorker:
                 if shoulders is not None:
                     with self._lock:
                         self._person_points.append(shoulders)
+                if self.form_enabled and landmarks is not None:
+                    self._add_form_frame(camera_capture_time(t_mono))
                 person, note = person_position(landmarks, self._width, self._height, self._intr, t_wall)
                 # 記録は推論したフレームだけ(推論しないフレームは前回の結果の使い回しなので記録しない)
                 if person is not None and self._person_rec is not None:

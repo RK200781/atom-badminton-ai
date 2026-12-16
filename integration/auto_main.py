@@ -18,6 +18,11 @@
 5 キー(ローラー停止)とスペースで自動狙い・自動発射とも切れる。
     H        弾道 ドライブ(角度・強さ固定、左右だけ人に向ける)⇔ 高い弾道(ロブ)
     Z/X/C    直前の発射の結果:足りない / ちょうど / 超えた
+    (段階5)  スイングごとの関節の角度(目安)を画面と practice_logs/<セッション>/form.csv に出す。--no-form で切る
+    P        練習メニューを頼む(Gemini Live。使えなければ決まりで作る。段階6)
+    N        画面に出ているメニューを選ぶ(始めるのは F キー・M キー・「スタート」。球数に達したら自動発射はオフ)
+    B        メニューをやめる
+    E        練習のまとめ:集計の数字から、2 文以内のアドバイス(Gemini Live。使えなければ決まった形の一言)
     J/K/L    直前の発射を打ち返せたか:打ち返した / 空振り / 振らなかった(自動の判定より優先。段階3)
 W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。スペース(停止)で自動狙い・自動発射とも切れる。
 
@@ -33,6 +38,7 @@ StickS3 のボタンは操作に使わない(表示とログだけ)。認識結�
 """
 
 import argparse
+import collections
 import datetime
 import logging
 import queue
@@ -54,6 +60,10 @@ from imu_sync import ImuSync
 from practice_log import SOURCE_AUTO, SOURCE_HUMAN, PracticeLog
 from rally_result import HIT, NO_SWING, RESULT_LABELS, SWING_MISS, UNKNOWN, RallyJudge
 from coach import Coach
+from form import FormTracker
+from menu import menu_arcs_allowed
+from practice_plan import MenuPlanner
+from summary import summarize
 from swing import SwingMonitor
 from session_video import SessionVideo
 from shots import ShotLog
@@ -101,12 +111,13 @@ class ConsoleInput:
 # ============================================================
 
 class AutoScreen(manual.Screen):
-    HEIGHT = 980
+    HEIGHT = 1060
 
     def __init__(self):
         super().__init__()
         self.auto: AutoStatus = None
         self.voice_lines = None     # --voice のときの表示((文字, 色) のリスト)
+        self.menu_lines = []        # 練習メニュー(段階6)
 
     def _footer_lines(self):
         voice = [] if self.voice_lines is None else [
@@ -117,6 +128,7 @@ class AutoScreen(manual.Screen):
             ("結果: 受け手が取りに行けば自動判定  Z:足りない X:ちょうど C:超えた(見送ったとき)", GRAY),
             ("1:発射  2/3/4:強さ 弱/中/強  5:ローラー停止  W/S:pitch -/+  A/D:yaw -/+", GRAY),
             ("スペース:停止  R:モーター再開  Q:終了   結果はターミナルに入力(help で例)", GRAY),
+            ("J/K/L:打ち返した/空振り/振らなかった  P:メニューを頼む N:選ぶ B:やめる  E:練習のまとめ", GRAY),
         ]
 
     def _build_lines(self, s, mock):
@@ -153,6 +165,7 @@ class AutoScreen(manual.Screen):
             lines.extend(speed_learn_lines(a.speed_learn))
         if self.voice_lines is not None:
             lines.extend(self.voice_lines)
+        lines.extend(self.menu_lines)
         lines.append((f"  学習: {a.model_text}", GRAY))
         lines.append((f"  録画: {a.video_name or 'していません'}", GRAY))
         for shot in reversed(a.recent_shots):
@@ -220,6 +233,21 @@ def swing_screen_line(mon, now: float):
     return (text, WHITE)
 
 
+def form_screen_line(tracker, rally=None):
+    """フォーム(段階5):最後のスイングの角度(目安)。打ち返した・空振りの両方が十分たまったら比較も 1 つ出す。"""
+    if tracker is None:
+        return ("フォーム: 使っていません", GRAY)
+    s = tracker.last
+    if s is None:
+        return ("フォーム(目安): まだスイングがありません", GRAY)
+    text = f"フォーム(目安): 最後のスイング {s.describe()}"
+    if rally is not None:
+        ready = [c for c in tracker.compare(rally.final) if c.ready]
+        if ready:
+            text += f"  {ready[0].text}"
+    return (text, WHITE)
+
+
 def coach_screen_line(coach):
     """声かけ(段階4):送った・捨てた数と、続けて打ち返せた回数。"""
     if coach is None:
@@ -242,6 +270,92 @@ def step_coach(coach, assistant, controller, launcher_status, now: float, plog=N
             plog.event("声かけ", None, notice.text)
     else:
         coach.sent_failed(notice)
+
+
+MENU_KEYS = ("p", "n", "b", "e")
+
+
+def make_summary_fn(controller, get_rally, swing_dps, get_form):
+    """練習の集計(数字だけ)を作る関数。rally・form はあとで None になることがあるので、関数で受け取る。"""
+    def build():
+        rally, form = get_rally(), get_form()
+        shots = [(s.shot_id, s.arc) for s in controller.shot_log.session_shots()]
+        results = {}
+        if rally is not None:
+            for sid, _ in shots:
+                r = rally.final(sid)
+                if r is not None:
+                    results[sid] = r
+        notes = []
+        if form is not None and rally is not None:
+            notes = [c.text for c in form.compare(rally.final) if c.ready]
+        return summarize(shots, results, list(swing_dps), notes)
+    return build
+
+
+def handle_menu_key(planner, controller, key: int, now: float) -> bool:
+    """P/N/B/E なら処理して True。発射機は動かさない(メニューを選んでも、自動発射は始まらない)。"""
+    if planner is None or key < 0 or key == 255:
+        return False
+    ch = chr(key & 0xFF).lower()
+    if ch not in MENU_KEYS:
+        return False
+    if ch == "p":
+        planner.request(now)
+    elif ch == "n":
+        runner = planner.accept()
+        if runner is not None:
+            # 選んだ時点の発射の数から数える(選んだ後の最初の発射も数え漏れないように)
+            planner._seen_runner, planner._seen_shots = runner, len(controller.shot_log.session_shots())
+            apply_menu_set(planner, controller, force=True)
+    elif ch == "b":
+        planner.cancel()
+        controller.menu_interval_sec = None
+    elif ch == "e":
+        planner.request_advice(now)
+    log.info("メニュー: %s", planner.note)
+    return True
+
+
+def apply_menu_set(planner, controller, force: bool = False) -> None:
+    """今のセットの間隔と弾道を発射機の設定に入れる(セットが変わったときだけ弾道を変える)。撃ち始めはしない。"""
+    runner = planner.runner
+    if runner is None or runner.finished:
+        controller.menu_interval_sec = None
+        return
+    controller.menu_interval_sec = runner.interval_sec()
+    key = (id(runner), runner.p.index)
+    if force or getattr(planner, "_applied_set", None) != key:
+        planner._applied_set = key
+        controller.set_arc(runner.arc())
+
+
+def step_menu(planner, controller, now: float, plog=None) -> None:
+    """メニューを 1 回分すすめる:球数に達したら自動発射をオフにし、次のセットの設定を入れる。"""
+    runner = planner.runner
+    if runner is not None:
+        # 撃った数は発射の記録から数える(出来事の知らせ先が壊れても、数え漏れないように)
+        shots = controller.shot_log.session_shots()
+        seen = getattr(planner, "_seen_shots", None)
+        if seen is None or getattr(planner, "_seen_runner", None) is not runner:
+            planner._seen_runner, planner._seen_shots, seen = runner, len(shots), len(shots)
+        for _ in range(len(shots) - seen):
+            runner.on_fire(now)
+        planner._seen_shots = len(shots)
+        stop = runner.take_stop()
+        if stop:
+            controller.disable(stop)            # **球数に達したら必ず自動発射をオフ**。次のセットも人が始める
+            log.info("%s。自動発射をオフにしました。", stop)
+            if plog is not None:
+                plog.event("メニュー", None, f"{stop}。自動発射をオフ")
+            if runner.finished:
+                planner.runner = None
+                controller.menu_interval_sec = None
+                planner.note = "メニューが終わりました"
+                planner.request_advice(now)
+        apply_menu_set(planner, controller)
+    for kind, text in planner.poll(now):
+        log.info("%s: %s", kind, text)
 
 
 RALLY_KEYS = {"j": HIT, "k": SWING_MISS, "l": NO_SWING}
@@ -499,6 +613,11 @@ def parse_args(argv=None):
                         metavar="N", help="速度学習版:ドライブの角度のまま、強さ 1〜3 を N 発ずつ撃って"
                                           f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
     parser.add_argument("--no-swing", action="store_true", help="IMU によるスイングの検出を使わない")
+    parser.add_argument("--no-menu", action="store_true",
+                        help="練習メニューと練習後のアドバイス(P/N/B/E キー、propose_menu)を使わない")
+    parser.add_argument("--no-form", action="store_true", help="フォームの評価(関節の角度)を使わない")
+    parser.add_argument("--hand", choices=["right", "left"], default=config.FORM_DOMINANT_ARM,
+                        help="利き腕(フォームの肘・肩の角度に使う)")
     parser.add_argument("--no-coach", action="store_true",
                         help="Gemini Live からの声かけ(結果・補充の知らせ)を使わない(会話は残る)")
     parser.add_argument("--no-rally", action="store_true", help="打ち返せたかの判定(自動と J/K/L キー)を使わない")
@@ -534,7 +653,8 @@ def main(argv=None) -> int:
     controller.on_event = events
     if plog is not None:
         events.add(plog.event)
-    imu_sync = swing_mon = rally = coach = None
+    imu_sync = swing_mon = rally = coach = form = planner = None
+    swing_dps = collections.deque(maxlen=500)
     console = ConsoleInput()
     voice = voice_log = gemini_log = None
     voice_control = VoiceControl(launcher, controller)
@@ -555,6 +675,10 @@ def main(argv=None) -> int:
         if camera_worker is not None:
             camera_worker.start()
             manual.open_camera_window()
+            camera_worker.form_hand = args.hand
+            camera_worker.form_enabled = not args.no_form
+            if not args.no_form:
+                form = FormTracker(camera_worker.form_frames)
         if not args.no_rally:
             if camera_worker is not None:
                 rally = RallyJudge(camera_worker.shuttle_track, camera_worker.person_track, camera_worker.width)
@@ -571,6 +695,11 @@ def main(argv=None) -> int:
                 if not args.no_coach and voice.uses_gemini:
                     coach = Coach()
                     events.add(lambda kind, shot_id, text, t: coach.on_fire(t) if kind == "発射" else None)
+        if not args.no_menu:
+            planner = MenuPlanner(voice if voice is not None and voice.uses_gemini else None,
+                                  make_summary_fn(controller, lambda: rally, swing_dps, lambda: form),
+                                  menu_arcs_allowed(controller.speed_learn is not None),
+                                  record=(lambda k, t: plog.event(k, None, t)) if plog is not None else None)
         console.start()
         print(HELP_TEXT, flush=True)
         screen = AutoScreen()
@@ -588,6 +717,12 @@ def main(argv=None) -> int:
                     if item.whisper is not None:
                         voice_log.write(item.whisper)
                         last_voice_result = item.whisper
+                    if item.menu_call is not None:
+                        if planner is not None:
+                            planner.on_menu_call(item.menu_call, time.monotonic())
+                            log.info("メニュー: %s", planner.note)
+                        else:
+                            voice.answer_tool(item.menu_call, False, "練習メニューは使っていません(--no-menu)")
                     if item.command is not None:
                         action = voice_control.handle(item.command, camera_ok=camera_worker is not None)
                         voice.report(item.command, action)
@@ -613,7 +748,14 @@ def main(argv=None) -> int:
                                 plog.event("スイング", None, ev.describe(), ev.peak_t)
                             for m in matches:
                                 plog.event("発射とスイング", m.shot_id, m.describe(), m.fire_t)
+                        if form is not None:
+                            for ev in swings:
+                                form.add_swing(ev)
+                            for m in matches:
+                                form.add_match(m)
                         for m in matches:
+                            if m.swing is not None:
+                                swing_dps.append(m.swing.peak_gyro_dps)
                             log.info("%s", m.describe())
                             if rally is not None:
                                 rally.add_match(m, time.monotonic())
@@ -629,6 +771,27 @@ def main(argv=None) -> int:
                 screen.voice_lines.append(swing_screen_line(swing_mon, time.monotonic()))
                 screen.voice_lines.append(rally_screen_line(rally))
                 screen.voice_lines.append(coach_screen_line(coach))
+                screen.voice_lines.append(form_screen_line(form, rally))
+            if planner is not None:
+                try:
+                    step_menu(planner, controller, time.monotonic(), plog)
+                    screen.menu_lines = [(t, WHITE) for t in planner.screen_lines(time.monotonic())]
+                except Exception as e:      # メニューの不具合:安全側に倒して自動発射を切り、メニューだけをやめる
+                    log.error("練習メニューでエラー(%s: %s)。自動発射をオフにして、メニューをやめます。", type(e).__name__, e)
+                    controller.disable("練習メニューの不具合")
+                    controller.menu_interval_sec = None
+                    planner = None
+                    screen.menu_lines = []
+            if form is not None:
+                try:
+                    for summary in form.poll(time.monotonic()):
+                        sid = form.shot_of(summary)
+                        log.info("フォーム(目安)%s: %s", "" if sid is None else f" #{sid}", summary.describe())
+                        if plog is not None:
+                            plog.form(sid, summary)
+                except Exception as e:      # フォームの不具合で、発射機の操作を止めない
+                    log.error("フォームの評価でエラー(%s: %s)。フォームの評価をやめます。", type(e).__name__, e)
+                    form = None
             if rally is not None:
                 try:
                     for r in rally.poll(time.monotonic()):
@@ -653,6 +816,8 @@ def main(argv=None) -> int:
                 except Exception as e:      # 声かけの不具合で、発射機の操作・会話を止めない
                     log.error("声かけでエラー(%s: %s)。声かけをやめます。", type(e).__name__, e)
                     coach = None
+            if handle_menu_key(planner, controller, key, time.monotonic()):
+                continue
             if handle_rally_key(rally, key, plog):
                 continue
             if handle_auto_key(controller, launcher, key) == manual.QUIT:

@@ -93,6 +93,8 @@ class AutoController:
         # 出来事を知らせる先 f(種類, 発射番号, 内容, monotonic)。練習の記録(practice_log.py)が使う。
         # 知らせるだけで、撃つ条件や撃ち方には関わらない。知らせる先でエラーが起きたら、知らせるのをやめる
         self.on_event = None
+        # 練習メニュー(段階6)のセットの発射の間隔。AUTO_FIRE_INTERVAL_SEC より長いときだけ効く(短くはできない)
+        self.menu_interval_sec: Optional[float] = None
         # 速度学習版:弾道はドライブに固定し、強さは speed_learn が決める
         self.speed_learn = speed_learn
         self._speed_learn_status: Optional[SpeedLearnStatus] = None
@@ -136,6 +138,22 @@ class AutoController:
         self.arc = ballistics.ARC_HIGH if self.arc == ballistics.ARC_LOW else ballistics.ARC_LOW
         log.info("弾道: %s", ballistics.ARC_LABELS[self.arc])
         self._speed_for = None   # 弾道で届く範囲が変わるので、強さも選び直す
+
+    def set_arc(self, arc: str) -> bool:
+        """弾道を決めた値にする(練習メニューのセット)。速度学習版ではドライブのまま。変えたら True。"""
+        if arc not in (ballistics.ARC_LOW, ballistics.ARC_HIGH) or arc == self.arc:
+            return False
+        if self.speed_learn is not None:
+            log.warning("速度学習版では、弾道はドライブのままです。")
+            return False
+        self.arc = arc
+        log.info("弾道: %s(練習メニュー)", ballistics.ARC_LABELS[self.arc])
+        self._speed_for = None
+        return True
+
+    def fire_interval_sec(self) -> float:
+        """自動発射の間隔。練習メニューの間隔が長ければそちら(AUTO_FIRE_INTERVAL_SEC より短くはならない)。"""
+        return max(config.AUTO_FIRE_INTERVAL_SEC, self.menu_interval_sec or 0.0)
 
     def enable_auto(self, why: str, pick_speed: bool = False) -> None:
         """自動狙いと自動発射をオンにする(M と F を押したのと同じ)。音声の「スタート」から使う。
@@ -314,8 +332,9 @@ class AutoController:
             reasons.append(REASON_NOT_SETTLED)
         if self._speed_learn_status is not None and self._speed_learn_status.finished:
             reasons.append(REASON_SPEED_LEARN_DONE)
-        if self._last_fire is not None and now - self._last_fire < config.AUTO_FIRE_INTERVAL_SEC:
-            reasons.append(f"前の発射から {config.AUTO_FIRE_INTERVAL_SEC:.0f} 秒たっていません")
+        interval = self.fire_interval_sec()
+        if self._last_fire is not None and now - self._last_fire < interval:
+            reasons.append(f"前の発射から {interval:.0f} 秒たっていません")
         reasons.extend(status.fire_reasons)
         return reasons
 
