@@ -53,6 +53,7 @@ from feedback import HELP_TEXT
 from imu_sync import ImuSync
 from practice_log import SOURCE_AUTO, SOURCE_HUMAN, PracticeLog
 from rally_result import HIT, NO_SWING, RESULT_LABELS, SWING_MISS, UNKNOWN, RallyJudge
+from coach import Coach
 from swing import SwingMonitor
 from session_video import SessionVideo
 from shots import ShotLog
@@ -175,6 +176,10 @@ def assistant_screen_lines(st):
     lat = "" if st.last_reply_latency is None else f"、返事まで {st.last_reply_latency:.1f} 秒"
     lines = [(f"会話: [{st.sending_label}] {st.mode_label}(Gemini {st.live.state}{lat})"
               + ("" if online else f"  ― {st.reason}"), GREEN if online else YELLOW)]
+    if st.last_notice_latency is not None or st.interruptions:
+        notice = "" if st.last_notice_latency is None else f"声かけまで {st.last_notice_latency:.1f} 秒"
+        cut = f"途中で止まった {st.interruptions} 回(物音で {st.noise_interruptions})" if st.interruptions else ""
+        lines.append((f"  {'、'.join(x for x in (notice, cut) if x)}", GRAY))
     if st.last_heard or st.last_reply:
         lines.append((f"  聞き取り「{st.last_heard[-30:]}」→ 返事「{st.last_reply[-40:]}」", GRAY))
     if st.last_note:
@@ -213,6 +218,30 @@ def swing_screen_line(mon, now: float):
         text += (f"  #{m.shot_id}: 発射から {m.since_fire_sec:.2f} 秒" if m.swing is not None
                  else f"  #{m.shot_id}: スイングなし({m.reason})")
     return (text, WHITE)
+
+
+def coach_screen_line(coach):
+    """声かけ(段階4):送った・捨てた数と、続けて打ち返せた回数。"""
+    if coach is None:
+        return ("声かけ: 使っていません", GRAY)
+    return (f"声かけ: 送った {coach.sent}・捨てた {coach.dropped}  続けて打ち返し {coach.streak}(最高 {coach.best_streak})",
+            GRAY)
+
+
+def step_coach(coach, assistant, controller, launcher_status, now: float, plog=None) -> None:
+    """声かけを 1 回分すすめる:シャトルの残りを見て、送ってよければ知らせを 1 つ送る(待たない)。"""
+    auto_firing = controller.fire_enabled
+    coach.on_feeder(launcher_status.shuttle, auto_firing, now)
+    can_send = auto_firing and assistant.can_notify(now, config.COACH_QUIET_AFTER_SPEECH_SEC)
+    notice = coach.next_notice(now, can_send)
+    if notice is None:
+        return
+    if assistant.send_notice(notice.text, now):
+        log.info("声かけの知らせ: %s", notice.text)
+        if plog is not None:
+            plog.event("声かけ", None, notice.text)
+    else:
+        coach.sent_failed(notice)
 
 
 RALLY_KEYS = {"j": HIT, "k": SWING_MISS, "l": NO_SWING}
@@ -470,6 +499,8 @@ def parse_args(argv=None):
                         metavar="N", help="速度学習版:ドライブの角度のまま、強さ 1〜3 を N 発ずつ撃って"
                                           f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
     parser.add_argument("--no-swing", action="store_true", help="IMU によるスイングの検出を使わない")
+    parser.add_argument("--no-coach", action="store_true",
+                        help="Gemini Live からの声かけ(結果・補充の知らせ)を使わない(会話は残る)")
     parser.add_argument("--no-rally", action="store_true", help="打ち返せたかの判定(自動と J/K/L キー)を使わない")
     parser.add_argument("--no-practice-log", action="store_true",
                         help="練習の記録(IMU と出来事。practice_logs/)を書かない")
@@ -503,7 +534,7 @@ def main(argv=None) -> int:
     controller.on_event = events
     if plog is not None:
         events.add(plog.event)
-    imu_sync = swing_mon = rally = None
+    imu_sync = swing_mon = rally = coach = None
     console = ConsoleInput()
     voice = voice_log = gemini_log = None
     voice_control = VoiceControl(launcher, controller)
@@ -537,6 +568,9 @@ def main(argv=None) -> int:
                 if not args.no_swing:
                     swing_mon = SwingMonitor(imu_sync.buffer)
                     events.add(swing_mon.on_event)
+                if not args.no_coach and voice.uses_gemini:
+                    coach = Coach()
+                    events.add(lambda kind, shot_id, text, t: coach.on_fire(t) if kind == "発射" else None)
         console.start()
         print(HELP_TEXT, flush=True)
         screen = AutoScreen()
@@ -594,10 +628,13 @@ def main(argv=None) -> int:
                     imu_sync.status(time.monotonic()) if imu_sync is not None else None))
                 screen.voice_lines.append(swing_screen_line(swing_mon, time.monotonic()))
                 screen.voice_lines.append(rally_screen_line(rally))
+                screen.voice_lines.append(coach_screen_line(coach))
             if rally is not None:
                 try:
                     for r in rally.poll(time.monotonic()):
                         log.info("打ち返せたか(自動): %s。%s", r.describe(), r.evidence.describe())
+                        if coach is not None:
+                            coach.on_rally(r.result, time.monotonic())
                         if plog is not None:
                             plog.rally(r.shot_id, r.result, SOURCE_AUTO, r.reason, r.evidence)
                             plog.event("打ち返し判定", r.shot_id, f"自動: {r.label}({r.reason})")
@@ -610,6 +647,12 @@ def main(argv=None) -> int:
                 cv2.imshow(config.CAMERA_WINDOW_NAME,
                            draw_auto_overlay(frame, screen.auto) if frame is not None else manual.WAITING_FRAME)
             key = cv2.waitKey(config.UI_REFRESH_MS)
+            if coach is not None and voice is not None:
+                try:
+                    step_coach(coach, voice, controller, launcher.status(), time.monotonic(), plog)
+                except Exception as e:      # 声かけの不具合で、発射機の操作・会話を止めない
+                    log.error("声かけでエラー(%s: %s)。声かけをやめます。", type(e).__name__, e)
+                    coach = None
             if handle_rally_key(rally, key, plog):
                 continue
             if handle_auto_key(controller, launcher, key) == manual.QUIT:
