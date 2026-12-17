@@ -118,3 +118,33 @@ class SpeakerStallTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PttBufferTest(unittest.TestCase):
+    def test_buffer_covers_a_whole_utterance(self):
+        """発話は最長 SEG_MAX_SEC で区切られ、聞き取りに約 1 秒かかる。その始めの声まで取っておけること。"""
+        self.assertGreaterEqual(settings.PTT_BUFFER_SEC, settings.SEG_MAX_SEC + 2.0)
+
+    def test_open_sends_start_of_long_utterance(self):
+        import asyncio
+        from voice import live as live_mod
+        clock = [0.0]
+        g = GeminiLive(GeminiConfig(api_key=tvl.KEY, live_model="t"), connect=tvl.FakeConnect(), clock=lambda: clock[0])
+        g.ptt = True
+        q = asyncio.Queue()
+        g._audio_q = q
+        n = settings.UDP_AUDIO_SAMPLES
+        per = n / settings.SAMPLE_RATE
+        t = 0.0
+        while t <= settings.SEG_MAX_SEC + 1.0:                    # 15 秒の発話 + 聞き取りの 1 秒
+            g._enqueue(q, np.full(n, 1, "<i2").tobytes(), t)
+            t += per
+        while not q.empty():
+            q.get_nowait()
+        g._open_turn_in_loop(0.0 - settings.PTT_PREROLL_SEC)      # 発話の始まりから送る
+        items = []
+        while not q.empty():
+            items.append(q.get_nowait())
+        self.assertIs(items[0], live_mod._ACTIVITY_START)
+        sent_sec = sum(len(x) for x in items[1:]) / 2 / settings.SAMPLE_RATE
+        self.assertGreater(sent_sec, settings.SEG_MAX_SEC)        # 発話の始めの声まで送っている
