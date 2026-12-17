@@ -64,11 +64,16 @@ class GeminiLogTest(unittest.TestCase):
         a, talking = self.conversation()
         v = gw.live_view(talking)
         self.assertTrue(v.talking)
-        self.assertIn("話しかけ中", v.detail)
-        self.assertIn("メニュー", v.detail)
+        self.assertEqual((v.title, v.color), ("話してください", gw.BLUE))   # 「どうぞ」の後は大きく「話してください」
+        self.assertIn("話し終わったら「どうぞ」", v.detail)
+        self.assertIn("秒で自動で終わり", v.detail)
+        self.assertIn("メニュー", v.detail2)                  # 聞こえた文
+        img = gw.GeminiLiveWindow(gui=None).render(v)
+        self.assertEqual(tuple(int(c) for c in img[60, 550]), gw.PAINT[gw.BLUE][0])
         v = gw.live_view(a.status())
         self.assertFalse(v.talking)
-        self.assertIn("どうぞ", v.detail)                      # つながっていれば話しかけ方を出す
+        self.assertEqual((v.title, v.color), ("接続済み", gw.GREEN))      # 閉じたら元に戻る
+        self.assertIn("「どうぞ」→ 話す →「どうぞ」", v.detail)        # つながっていれば話しかけ方を出す
         texts = [gw.log_line(e)[0] for e in v.log]
         self.assertTrue(any("あなた「メニューを作って」" in t for t in texts))
         self.assertTrue(any("Gemini「はい、作りますね」" in t for t in texts))

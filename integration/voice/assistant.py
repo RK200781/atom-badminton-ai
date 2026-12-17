@@ -157,6 +157,8 @@ class VoiceAssistant:
         self._ptt_closed_t = None   # 最後に閉じた時刻(Gemini のスタートを受け付けるかの判断に使う)
         self._heard = ""            # 今の会話の、聞き取った文(少しずつ届くのをつなげる)
         self._reply = ""
+        self._reply_keywords = 0        # 今の返事の文字起こしに「どうぞ」が何回あったか
+        self._gemini_said_keyword = collections.deque(maxlen=50)   # Gemini が「どうぞ」と言った時刻(monotonic)
         self.last_heard = self.last_reply = self.last_note = ""
         # 状態ウィンドウ(gemini_window.py)に出す、最近の会話のログ。選手が、声が届いているか見る用
         self.recent_log = collections.deque(maxlen=RECENT_LOG_MAX)
@@ -322,6 +324,10 @@ class VoiceAssistant:
             else:
                 m.on_activity(ev.time, reply=not ev.text)   # 声が届き始めた(文字起こしは数えない)
             self._reply += ev.text
+            n = count_ptt_keywords(self._reply)     # 文字起こしは細切れで届く(「どう」「ぞ」)ので、つなげた文で数える
+            if n > self._reply_keywords:
+                self._reply_keywords = n
+                self._gemini_said_keyword.append(ev.time)
             return None, None
         if ev.kind in (TURN_DONE, INTERRUPTED):
             if ev.kind == INTERRUPTED:
@@ -405,8 +411,8 @@ class VoiceAssistant:
         start = u.finalized_time - u.duration_sec      # 区切った音の始まり(受け取った時刻の物差し)
         n = count_ptt_keywords(r.text)
         if n and self._ptt_echo(start, u.speech_end_time):
-            log.info("「%s」の「どうぞ」はスピーカーの音と重なっていたので、無視します(Gemini 自身の声かもしれない)。", r.text)
-            self._log("合図", f"「{r.text}」:スピーカーの音と重なっていたので無視")
+            log.info("「%s」の「どうぞ」は、スピーカーの Gemini の「どうぞ」と重なっていたので、無視します。", r.text)
+            self._log("合図", f"「{r.text}」:Gemini 自身の「どうぞ」と重なっていたので無視")
             n = 0
         if self._ptt_open_t is not None:
             self._ptt_texts.append(r.text)
@@ -432,14 +438,28 @@ class VoiceAssistant:
             self._ptt_close("1 つの発話に「どうぞ」が 2 回")
 
     def _ptt_echo(self, start: float, end: float) -> bool:
+        """start〜end の発話の「どうぞ」が、Gemini 自身の声(スピーカーの音をマイクが拾ったもの)か。
+
+        スピーカーが鳴っていて、しかもそのころ Gemini が「どうぞ」と言っていたときだけ True。
+        Gemini が「どうぞ」と言っていなければ、スピーカーが鳴っていても選手の「どうぞ」として受け付ける
+        (発話は最長 15 秒で区切られるので、鳴っていたかだけで決めると、選手の「どうぞ」まで無視してしまう)。
+        """
         p, m = self.player, settings.PTT_ECHO_MARGIN_SEC
         if p is None:
             return False
         between = getattr(p, "sound_between", None)
         if between is not None:
-            return bool(between(start - m, end + m))
-        last = getattr(p, "last_sound_time", None)
-        return last is not None and last >= start - m
+            overlapped = bool(between(start - m, end + m))
+        else:
+            last = getattr(p, "last_sound_time", None)
+            overlapped = last is not None and last >= start - m
+        if not overlapped:
+            return False
+        slack = settings.PTT_ECHO_TEXT_SLACK_SEC
+        said = any(start - m - slack <= t <= end + m + slack for t in self._gemini_said_keyword)
+        if not said:
+            log.info("スピーカーは鳴っていましたが、Gemini は「どうぞ」と言っていないので、選手の「どうぞ」として受け付けます。")
+        return said
 
     def _ptt_close(self, why: str) -> None:
         if self._ptt_open_t is None:
@@ -492,6 +512,7 @@ class VoiceAssistant:
             if reply:
                 self.recent_log.append((now, LOG_REPLY, reply + suffix))
         self._heard = self._reply = ""
+        self._reply_keywords = 0
 
     def _log(self, kind: str, text: str, latency=None, recent: bool = True) -> None:
         if recent and kind not in RECENT_LOG_HIDDEN:

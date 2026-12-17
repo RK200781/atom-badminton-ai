@@ -19,7 +19,8 @@ from voice import settings  # noqa: E402
 from voice.assistant import VoiceAssistant  # noqa: E402
 from voice.commands import NONE, START, STOP, CommandResult, count_ptt_keywords, normalize, strip_ptt_keywords  # noqa: E402
 from voice.link import FALLBACK, ONLINE, LinkMonitor  # noqa: E402
-from voice.live import CONNECTED, DISCONNECTED, HEARD, TOOL, GeminiLive, LiveEvent, ToolCall, build_live_config  # noqa: E402
+from voice.live import (CONNECTED, DISCONNECTED, HEARD, REPLY, TOOL, TURN_DONE, GeminiLive, LiveEvent,  # noqa: E402
+                        ToolCall, build_live_config)  # noqa: E402
 from voice.llm import GeminiConfig  # noqa: E402
 from voice.player import AudioPlayer  # noqa: E402
 from voice.records import EventLog  # noqa: E402
@@ -189,15 +190,42 @@ class AssistantPttTest(unittest.TestCase):
         self.hear(a, said("どうぞ、メニュー作って、どうぞ", end=5.0))
         self.assertEqual([k for k, _ in self.live.turns], ["open", "close"])
 
+    def gemini_says(self, a, t, *pieces):
+        """Gemini の返事の文字起こし(細切れで届く)と、その返事の終わり。"""
+        for text in pieces:
+            self.live.queue.append(LiveEvent(kind=REPLY, time=t, text=text))
+        self.live.queue.append(LiveEvent(kind=TURN_DONE, time=t))
+        a.poll()
+
     def test_echo_and_not_keyword(self):
         a = self.make()
         self.player.spans = [(4.0, 5.5)]                         # Gemini が話していた
+        self.gemini_says(a, 4.5, "はい、どう", "ぞ")              # Gemini 自身が「どうぞ」と言った(細切れ)
         self.now = 6.0
         self.hear(a, said("はい、どうぞ", end=5.0))
         self.assertEqual(self.live.turns, [])
+        self.assertIn("Gemini 自身の「どうぞ」", a.status().recent_log[-1][2])
         self.now = 16.0
         self.hear(a, said("どうぞよろしくお願いします", end=15.0))
         self.assertEqual(self.live.turns, [])
+
+    def test_speaker_without_keyword_does_not_block(self):
+        """スピーカーが鳴っていても、Gemini が「どうぞ」と言っていなければ、選手の「どうぞ」を受け付ける。"""
+        a = self.make()
+        self.player.spans = [(4.0, 9.0)]                         # 15 秒で区切った発話の途中で、Gemini が返事をしていた
+        self.gemini_says(a, 5.0, "どんな練習がご希望ですか?", "内容を教えてください。")
+        self.now = 16.0
+        self.hear(a, said("どうぞ先ほどの4球の", end=15.0, sec=14.1))
+        self.assertEqual([k for k, _ in self.live.turns], ["open"])
+
+    def test_old_keyword_from_gemini_does_not_block_later(self):
+        a = self.make()
+        self.player.spans = [(4.0, 5.0), (30.0, 33.0)]
+        self.gemini_says(a, 4.5, "どうぞ")                       # 前の返事で「どうぞ」と言っていた
+        self.gemini_says(a, 31.0, "わかりました")                 # 今の返事には無い
+        self.now = 36.0
+        self.hear(a, said("どうぞ", end=35.0, sec=6.0))
+        self.assertEqual([k for k, _ in self.live.turns], ["open"])
 
     def test_stop_works_without_keyword_and_while_open(self):
         a = self.make()

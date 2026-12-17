@@ -38,7 +38,8 @@ LIVE_WAITING = "つなぎ直し待ち"
 LIVE_IDLE = "音声待ち"
 UNUSED = "使っていません"
 
-GREEN, YELLOW, RED, GRAY = "green", "yellow", "red", "gray"
+GREEN, YELLOW, RED, GRAY, BLUE = "green", "yellow", "red", "gray", "blue"
+TALK_TITLE = "話してください"     # 「どうぞ」の後(話しかけ中。声を Gemini に送っている)。接続の色とは別の青で出す
 COLORS = {LIVE_CONNECTED: GREEN, LIVE_CONNECTING: YELLOW, LIVE_WAITING: YELLOW, LIVE_IDLE: YELLOW,
           LIVE_STOPPED: RED, LIVE_NO_KEY: RED}
 # (背景, 文字) の色。BGR
@@ -47,10 +48,12 @@ PAINT = {
     YELLOW: ((40, 200, 235), (20, 20, 20)),
     RED: ((50, 50, 200), (255, 255, 255)),
     GRAY: ((95, 95, 95), (235, 235, 235)),
+    BLUE: ((185, 105, 25), (255, 255, 255)),
 }
 # 日本語フォントが無いときの英字
 ASCII_TITLES = {LIVE_CONNECTED: "CONNECTED", LIVE_CONNECTING: "CONNECTING", LIVE_WAITING: "RECONNECT WAIT",
-                LIVE_IDLE: "WAITING AUDIO", LIVE_STOPPED: "STOPPED", LIVE_NO_KEY: "NO KEY", UNUSED: "NOT USED"}
+                LIVE_IDLE: "WAITING AUDIO", LIVE_STOPPED: "STOPPED", LIVE_NO_KEY: "NO KEY", UNUSED: "NOT USED",
+                TALK_TITLE: "TALK NOW"}
 
 # 会話のログの色(暗い背景の上の文字。BGR)
 LOG_BG = (32, 32, 32)
@@ -59,7 +62,7 @@ LOG_COLORS = {"あなた": (255, 255, 255), "Gemini": (140, 235, 140), "合図":
               "切り替え": (90, 210, 240), "途中で止まった": (90, 210, 240)}
 LOG_OTHER_COLOR = (190, 190, 190)
 MAX_TEXT = 300         # 1 件の文はここまでで切る(長い返事でも描画が重くならないように)
-HEADER_HEIGHT = 130
+HEADER_HEIGHT = 156
 # Gemini が呼ぶ関数の名前を、選手に分かる言葉にする
 FUNCTION_WORDS = {"start_launcher": "発射を始める", "stop_launcher": "止める", "propose_menu": "メニューの提案"}
 KIND_WORDS = {"関数": "Gemini の指示", "関数の結果": "指示の結果"}     # 状態(色の帯)の高さ。その下が会話のログ
@@ -82,6 +85,7 @@ class LiveView:
     color: str      # GREEN / YELLOW / RED / GRAY
     log: list = field(default_factory=list)   # 会話のログ [(時刻, 種類, 文)]。古い順
     talking: bool = False                     # 「どうぞ」で話しかけている途中(声を Gemini に送っている)
+    detail2: str = ""                         # 小さい 2 行目(話しかけ中に、PC が聞き取った文)
 
 
 def log_line(entry, secret: str = "") -> tuple:
@@ -113,17 +117,23 @@ def live_view(st, unused_reason: str = "", no_key: bool = False, secret: str = "
     color = COLORS.get(state, YELLOW)
     log = list(getattr(st, "recent_log", []) or [])
     talking = bool(getattr(st, "ptt_open", False))
+    detail2 = ""
     if talking:
+        # 「どうぞ」の後:大きく「話してください」(青)。話し終わりの合図と、自動で終わるまでの秒数、聞こえた文
+        state, color = TALK_TITLE, BLUE
+        left = getattr(st, "ptt_left_sec", None)
+        detail = ("● 送信中 ― 話し終わったら「どうぞ」"
+                  + ("" if left is None else f"(あと {left:.0f} 秒で自動で終わり)"))
         heard = getattr(st, "ptt_heard", "")
-        detail = "● 話しかけ中(「どうぞ」で終わり)" + (f"  聞こえた「{heard}」" if heard else "  …")
+        detail2 = f"聞こえた「{heard}」" if heard else "聞こえた: (まだありません)"
     elif color == GREEN:
-        detail = "「どうぞ」で話しかけられます" if getattr(st, "ptt", False) else ""
+        detail = "話しかけるときは「どうぞ」→ 話す →「どうぞ」" if getattr(st, "ptt", False) else ""
     elif state == LIVE_IDLE:
         detail = "StickS3 の音声が届いていないので、つながずに待っています"
     else:
         detail = getattr(live, "error", "") or (getattr(st, "reason", "") if state != LIVE_CONNECTING else "")
     return LiveView(state, redact_keys(detail, secret), color,
-                    [(t, k, redact_keys(x, secret)) for t, k, x in log], talking)
+                    [(t, k, redact_keys(x, secret)) for t, k, x in log], talking, redact_keys(detail2, secret))
 
 
 class GeminiLiveWindow:
@@ -168,7 +178,9 @@ class GeminiLiveWindow:
         draw.text((16, 10), "Gemini Live", font=self._small, fill=fg)
         draw.text((16, 42), view.title, font=self._big, fill=fg)
         if view.detail:
-            draw.text((16, HEADER_HEIGHT - 32), self._fit(view.detail), font=self._small, fill=fg)
+            draw.text((16, 100), self._fit(view.detail), font=self._small, fill=fg)
+        if view.detail2:
+            draw.text((16, 126), self._fit(view.detail2), font=self._small, fill=fg)
         self._draw_log(draw, view)
         return np.asarray(pil)
 
