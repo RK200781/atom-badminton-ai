@@ -7,6 +7,7 @@
     player.clear()                          # 鳴らしている途中の声をやめる(Gemini が話を止めたとき)
     player.beep(2)                          # 短い通知音を 2 回(VOICEVOX が使えないときの知らせ)
     player.last_sound_time                  # 最後に音を鳴らした時刻(マイクが拾った声と区別するため)
+    player.sound_between(t0, t1)            # t0〜t1 のどこかで音を鳴らしていたか(「どうぞ」が Gemini の声でないか)
     player.stop()
 
 スピーカーが使えなくても例外にしない(error に理由を入れ、音は捨てる。発射機の操作はそのまま)。
@@ -68,6 +69,7 @@ class AudioPlayer:
         self._stream = None
         self._clock = clock
         self.last_sound_time = None     # 最後に音を鳴らした時刻(clock。まだなら None)
+        self._spans = collections.deque(maxlen=64)  # 鳴らしていた間 [始め, 終わり](clock)
         self.error = ""
 
     def start(self) -> bool:
@@ -109,6 +111,11 @@ class AudioPlayer:
             self._chunks.clear()
             self._offset = 0
 
+    def sound_between(self, t0: float, t1: float) -> bool:
+        """t0〜t1(clock)のどこかで音を鳴らしていたか。"""
+        with self._lock:
+            return any(start <= t1 and end >= t0 for start, end in self._spans)
+
     @property
     def playing(self) -> bool:
         with self._lock:
@@ -128,6 +135,13 @@ class AudioPlayer:
                     self._chunks.popleft()
                     self._offset = 0
         if filled > 0:
-            self.last_sound_time = self._clock()
+            now = self._clock()
+            self.last_sound_time = now
+            gap = 2.0 * frames / self.rate + 0.05   # 続けて鳴らしているなら、同じ間にまとめる
+            with self._lock:
+                if self._spans and now - self._spans[-1][1] <= gap:
+                    self._spans[-1][1] = now
+                else:
+                    self._spans.append([now - frames / self.rate, now])
         if filled < frames:
             out[filled:] = 0

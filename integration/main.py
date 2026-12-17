@@ -314,8 +314,11 @@ def parse_args(argv=None):
     parser.add_argument("--mock", action="store_true", help="実機の代わりに偽物のモーターと Arduino を使う")
     parser.add_argument("--serial-port", default=config.SERIAL_PORT,
                         help=f"Arduino の COM ポート(既定: {config.SERIAL_PORT})")
+    parser.add_argument("--can-interface", default=config.CAN_INTERFACE, choices=config.CAN_INTERFACES,
+                        help="USB-CAN の種類:slcan(CANable 系。COM ポート)/ pcan(PCAN-USB・XCAN-USB)"
+                             f"(既定: {config.CAN_INTERFACE})")
     parser.add_argument("--can-channel", default=config.CAN_CHANNEL,
-                        help=f"USB-CAN の channel(既定: {config.CAN_CHANNEL})")
+                        help=f"USB-CAN の channel(既定: {config.CAN_CHANNEL}。pcan なら {config.PCAN_DEFAULT_CHANNEL})")
     parser.add_argument("--mock-can-fail-after", type=float, default=None, metavar="SEC",
                         help="--mock のとき、この秒数後にモーターの通信エラーを起こす(R キーの再開を試す用)")
     parser.add_argument("--no-camera", action="store_true", help="カメラを使わない(発射機の操作だけ)")
@@ -333,7 +336,9 @@ def build_launcher(args) -> Launcher:
         motors = MotorController(lambda: mock.FakeCanPort(fail_after_sec=args.mock_can_fail_after), trace=trace)
         feeder = Feeder(mock.FakeArduinoSerial)
     else:
-        motors = MotorController(lambda: PythonCanPort(channel=args.can_channel), trace=trace)
+        interface = getattr(args, "can_interface", config.CAN_INTERFACE)
+        channel = config.can_channel_for(interface, args.can_channel)
+        motors = MotorController(lambda: PythonCanPort(interface=interface, channel=channel), trace=trace)
         feeder = Feeder(lambda: open_serial(args.serial_port))
     return Launcher(motors, feeder)
 
@@ -392,7 +397,9 @@ def build_camera(args, on_raw_frame=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     recent = setup_logging()
-    log.info("起動します(%s)。", "MOCK" if args.mock else f"実機 CAN={args.can_channel} Arduino={args.serial_port}")
+    log.info("起動します(%s)。", "MOCK" if args.mock else
+             f"実機 CAN={args.can_interface} {config.can_channel_for(args.can_interface, args.can_channel)} "
+             f"Arduino={args.serial_port}")
     if not args.no_camera:
         start_yolo_preload()
 

@@ -11,8 +11,20 @@
 # ============================================================
 
 # CubeMars モーター: USB-CAN(slcan)。セル2:58〜62
+# アダプタの種類(--can-interface):
+#   "slcan" = CANable 系(COM ポートとして見える。channel は "COM4@115200")
+#   "pcan"  = PEAK PCAN-USB とその互換品(XCAN-USB など。PEAK の Device Driver Setup が要る。channel は "PCAN_USBBUS1")
 CAN_INTERFACE = "slcan"
 CAN_CHANNEL = "COM6@115200"   # slcan アダプタの COM ポート@シリアル速度
+PCAN_DEFAULT_CHANNEL = "PCAN_USBBUS1"   # pcan で --can-channel が COM のままなら、これを使う
+CAN_INTERFACES = ("slcan", "pcan")
+
+
+def can_channel_for(interface: str, channel: str) -> str:
+    """pcan なのに channel が COM ポートの形(既定のまま)なら、PCAN の 1 台目にする。"""
+    if interface == "pcan" and str(channel).upper().startswith("COM"):
+        return PCAN_DEFAULT_CHANNEL
+    return channel
 CAN_BITRATE = 1_000_000       # CAN バスのビットレート 1Mbps
 
 # Arduino(ローラーと装填): セル4:24〜32、ino:90

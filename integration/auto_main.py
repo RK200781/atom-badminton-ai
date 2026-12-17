@@ -35,6 +35,8 @@ W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。ス�
 
 音声(既定でオン。--no-voice で切る。voice_control.py、voice/assistant.py):「ストップ」= スペースと同じ停止、「スタート」= 止める前の強さで
 自動狙い・自動発射をオン。基本は Gemini Live と会話し、スタートは Gemini に任せる。ストップは Whisper が常に聞いている。
+Gemini にはトランシーバー式で話しかける:「どうぞ」→ 話す → 「どうぞ」(その間の声だけを送る。--gemini-open-mic で前の動き)。
+例:「どうぞ、発射を始めて、どうぞ」「どうぞ、練習メニューを作って、どうぞ」。「ストップ」は合図なしでいつでも効く。
 回線が悪いときは Whisper でスタート・ストップだけ使え、VOICEVOX で「接続が切れました」「接続が戻りました」と知らせる。
 StickS3 のボタンは操作に使わない(表示とログだけ)。認識結果は voice_logs/voice_<セッション>.csv。記録は shots/shots_<セッション>.csv(Git で共有する)、録画は shots/session_<セッション>.mp4。
 """
@@ -114,9 +116,10 @@ class ConsoleInput:
 # ============================================================
 
 class AutoScreen(manual.Screen):
-    BAR = 48                        # 上の帯(ボタン)の高さ
+    BAR = 88                        # 上の帯(ラケットのボタン、Gemini に送っているか)の高さ
     HEIGHT = 1060 - BAR             # 帯の下の文字の部分(帯と合わせて 1060)
     RACKET_BUTTON = (16, 8, 236, 40)    # 「ラケット切り替え」ボタン(x0, y0, x1, y1。帯の中の位置 = 画面の位置)
+    GEMINI_BADGE = (16, 48, 944, 80)    # Gemini に声を送っているかの表示
 
     def __init__(self):
         super().__init__()
@@ -126,6 +129,7 @@ class AutoScreen(manual.Screen):
         self.racket_text = "ラケット: 音声・IMU を使っていません"
         self.racket_enabled = False     # 切り替えられるか(UDP で受信しているとき)
         self.racket_clicked = False     # ボタンが押された(メインのループで処理して False に戻す)
+        self.gemini_text, self.gemini_state = "Gemini: 使っていません", GEMINI_OFF
 
     def on_mouse(self, event, x, y, flags=0, param=None) -> None:
         """cv2.setMouseCallback 用。ボタンの中で左クリックされたら racket_clicked を立てる。"""
@@ -141,22 +145,28 @@ class AutoScreen(manual.Screen):
         cv2.rectangle(bar, (x0, y0), (x1, y1), WHITE if self.racket_enabled else GRAY, 1)
         label, color = "ラケット切り替え (T)", WHITE if self.racket_enabled else GRAY
         state_color = GREEN if self.racket_enabled else GRAY
+        g0, h0, g1, h1 = self.GEMINI_BADGE
+        fill, gemini_color = GEMINI_BADGE_COLORS[self.gemini_state]
+        cv2.rectangle(bar, (g0, h0), (g1, h1), fill, -1)
         if self._font is None:
             cv2.putText(bar, "RACKET (T)", (x0 + 10, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 1)
             cv2.putText(bar, self.racket_text.encode("ascii", "replace").decode(), (x1 + 16, y1 - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, state_color, 1)
+            cv2.putText(bar, self.gemini_text.encode("ascii", "replace").decode(), (g0 + 10, h1 - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, gemini_color, 1)
         else:
             from PIL import Image, ImageDraw
             pil = Image.fromarray(bar)
             draw = ImageDraw.Draw(pil)
             draw.text((x0 + 12, y0 + 5), label, font=self._font, fill=color)
             draw.text((x1 + 16, y0 + 5), self.racket_text, font=self._font, fill=state_color)
+            draw.text((g0 + 12, h0 + 5), self.gemini_text, font=self._font, fill=gemini_color)
             bar = np.asarray(pil)
         return np.vstack([bar, body])
 
     def _footer_lines(self):
         voice = [] if self.voice_lines is None else [
-            ("音声:「スタート」= 止める前の強さで自動狙い・自動発射オン  「ストップ」= 停止(スペースと同じ。いつでも Whisper が聞く)",
+            ("音声:Gemini には「どうぞ」→ 話す →「どうぞ」  「ストップ」= 停止(合図なしでいつでも。スペースと同じ)",
              GRAY)]
         return voice + [
             ("M:自動狙い オン/オフ  F:自動発射 オン/オフ  H:弾道 低い/高い  (W/A/S/D で自動狙いは切れる)", GRAY),
@@ -330,6 +340,31 @@ def make_summary_fn(controller, get_rally, swing_dps, get_form):
 
 
 RACKET_KEY = "t"
+
+# Gemini に声を送っているかの表示(上の帯)
+GEMINI_OFF, GEMINI_WAITING, GEMINI_SENDING, GEMINI_DOWN = "off", "waiting", "sending", "down"
+GEMINI_BADGE_COLORS = {     # (帯の色, 文字の色)。BGR
+    GEMINI_OFF: ((55, 55, 55), GRAY),
+    GEMINI_WAITING: ((50, 90, 40), WHITE),      # 緑:送っていない(「どうぞ」で話しかけられる)
+    GEMINI_SENDING: ((40, 40, 200), WHITE),     # 赤:送信中
+    GEMINI_DOWN: ((30, 110, 140), WHITE),       # 黄土色:つながっていない
+}
+
+
+def gemini_screen_state(st):
+    """VoiceAssistant.status()(なければ None)→ (上の帯の文, GEMINI_*)。"""
+    if st is None or st.live is None:
+        return "Gemini: 使っていません(声は外に送っていません)", GEMINI_OFF
+    if st.mode != "gemini":
+        return "Gemini: つながっていません ― 声は送っていません(スタート・ストップは Whisper)", GEMINI_DOWN
+    if st.ptt:
+        if st.ptt_open:
+            left = "" if st.ptt_left_sec is None else f"、あと {st.ptt_left_sec:.0f} 秒で自動で終わり"
+            return f"● Gemini に送信中 ―「どうぞ」で終わり{left}", GEMINI_SENDING
+        return "Gemini: 止まっています(声は送っていません)―「どうぞ」で話しかける", GEMINI_WAITING
+    if st.sending:
+        return "● Gemini に送信中(ずっと聞いています。--gemini-open-mic)", GEMINI_SENDING
+    return "Gemini: 止まっています(声は送っていません)", GEMINI_WAITING
 
 
 def racket_receiver(voice):
@@ -576,7 +611,8 @@ def start_voice(args, session):
         cfg = load_gemini_config()
         if cfg.has_key:
             player = AudioPlayer()
-            live = GeminiLive(cfg, on_audio_out=player.play_pcm16, on_interrupted=player.clear)
+            live = GeminiLive(cfg, on_audio_out=player.play_pcm16, on_interrupted=player.clear,
+                              ptt=not args.gemini_open_mic)
             from voice.tts import Announcer, Voicevox
             # VOICEVOX が使えないとき・--no-voicevox のときは、知らせの代わりに通知音を鳴らす
             announcer = Announcer(None if args.no_voicevox else Voicevox(), player)
@@ -588,7 +624,8 @@ def start_voice(args, session):
     pipeline = VoicePipeline(engine=engine, device_id=args.voice_device_id, audio_port=args.voice_audio_port,
                              imu_port=args.voice_imu_port, audio_listener=live.feed_audio if live else None)
     assistant = VoiceAssistant(pipeline, live=live, announcer=announcer, player=player, event_log=event_log,
-                               start_max_latency_sec=config.VOICE_START_MAX_LATENCY_SEC)
+                               start_max_latency_sec=config.VOICE_START_MAX_LATENCY_SEC,
+                               ptt=not args.gemini_open_mic)
     try:
         assistant.start()
     except OSError as e:
@@ -601,8 +638,12 @@ def start_voice(args, session):
     result_log = ResultLog(voice_settings.LOG_DIR, session)
     log.info("音声で操作できます(Whisper %s を準備中。認識結果: %s)。", engine.model_name, result_log.path)
     if live is not None:
-        log.info("Gemini Live(%s)に接続します。つながっている間は、StickS3 の声を Google に送ります"
-                 "(送らないなら --no-gemini-live)。記録: %s", live.cfg.live_model, event_log.path)
+        if live.ptt:
+            log.info("Gemini Live(%s)に接続します。トランシーバー式:「どうぞ」と言ってから、もう一度「どうぞ」と"
+                     "言うまでの声だけを Google に送ります(それ以外は無音を送る)。記録: %s", live.cfg.live_model, event_log.path)
+        else:
+            log.info("Gemini Live(%s)に接続します。つながっている間は、StickS3 の声を Google に送ります"
+                     "(送らないなら --no-gemini-live)。記録: %s", live.cfg.live_model, event_log.path)
     else:
         log.info("Gemini Live は使いません。声は外部に送りません(Whisper は PC の中で動きます)。")
     return assistant, result_log, event_log
@@ -668,6 +709,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="発射機の統合版(自動・学習版)")
     parser.add_argument("--mock", action="store_true", help="実機の代わりに偽物のモーターと Arduino を使う")
     parser.add_argument("--serial-port", default=config.SERIAL_PORT)
+    parser.add_argument("--can-interface", default=config.CAN_INTERFACE, choices=config.CAN_INTERFACES,
+                        help="USB-CAN の種類:slcan(CANable 系。COM ポート)/ pcan(PCAN-USB・XCAN-USB。"
+                             f"--can-channel を省くと {config.PCAN_DEFAULT_CHANNEL})")
     parser.add_argument("--can-channel", default=config.CAN_CHANNEL)
     parser.add_argument("--mock-can-fail-after", type=float, default=None, metavar="SEC")
     parser.add_argument("--camera-file", type=Path, default=None, metavar="VIDEO",
@@ -688,6 +732,9 @@ def parse_args(argv=None):
     parser.add_argument("--no-gemini-live", action="store_true",
                         help="Gemini Live を使わない(Whisper のスタート・ストップだけ。声を外に送らない)")
     parser.add_argument("--no-voicevox", action="store_true", help="接続の知らせを VOICEVOX で言わない")
+    parser.add_argument("--gemini-open-mic", action="store_true",
+                        help="トランシーバー式(「どうぞ」で話しかけ始め・終わり)をやめ、声をずっと Gemini Live に送る"
+                             "(前の動き。スピーカーの Gemini の声をマイクが拾うと、返事が途切れる)")
     parser.add_argument("--speed-learn", nargs="?", type=int, const=config.SPEED_LEARN_SHOTS, default=None,
                         metavar="N", help="速度学習版:ドライブの角度のまま、強さ 1〜3 を N 発ずつ撃って"
                                           f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
@@ -715,7 +762,9 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     recent = manual.setup_logging()
     manual.start_yolo_preload()   # YOLO の準備は遅いので、最初に別のスレッドで始める
-    log.info("自動版を起動します(%s)。", "MOCK" if args.mock else f"実機 CAN={args.can_channel} Arduino={args.serial_port}")
+    log.info("自動版を起動します(%s)。", "MOCK" if args.mock else
+             f"実機 CAN={args.can_interface} {config.can_channel_for(args.can_interface, args.can_channel)} "
+             f"Arduino={args.serial_port}")
 
     # 複数の PC で同じ秒に起動しても重ならないよう、日時に乱数 4 桁を付ける
     session = f"{datetime.datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(2)}"
@@ -885,6 +934,8 @@ def main(argv=None) -> int:
                     log.error("打ち返せたかの判定でエラー(%s: %s)。判定をやめます。", type(e).__name__, e)
                     rally = None
             screen.racket_text, screen.racket_enabled = racket_screen_state(voice)
+            screen.gemini_text, screen.gemini_state = gemini_screen_state(
+                voice.status() if voice is not None else None)
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
             if camera_worker is not None:
                 frame = camera_worker.latest_frame()

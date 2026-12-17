@@ -205,12 +205,17 @@ class FakeSession:
         self.tool_responses = []
         self.client_content = []
         self.texts = []
+        self.order = []         # 送った順:("audio", bytes) / ("activity_start", None) / ("activity_end", None)
 
     async def send_realtime_input(self, audio=None, **kw):
         if audio is not None:
             self.audio.append(audio)
+            self.order.append(("audio", audio["data"]))
         if "text" in kw:
             self.texts.append(kw["text"])
+        for k in ("activity_start", "activity_end"):
+            if k in kw:
+                self.order.append((k, None))
 
     async def send_client_content(self, turns=None, turn_complete=False):
         self.client_content.append((turns, turn_complete))

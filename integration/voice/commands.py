@@ -97,3 +97,42 @@ def parse_label(text: str):
     if not t:
         return None
     return LABEL_ALIASES.get(t) or LABEL_ALIASES.get(t.lower())
+
+
+def _ptt_pattern():
+    words = sorted({normalize(w) for w in settings.PTT_KEYWORDS} - {""}, key=len, reverse=True)
+    # normalize は語尾の「ー」を落とすので(「どーぞー」→「ドーゾ」)、続く「ー」もまとめて合図とする
+    return re.compile("(?:" + "|".join(re.escape(w) for w in words) + ")ー*") if words else None
+
+
+def _ptt_parts(text: str):
+    """(normalize した文、合図とみなさない言葉の位置を守るための置き換え表)。"""
+    norm = normalize(text)
+    kept = {}
+    for i, word in enumerate(settings.PTT_NOT_KEYWORDS):
+        mark = chr(0xE000 + i)      # 私用領域の文字で一時的に置き換える
+        if normalize(word) in norm:
+            norm = norm.replace(normalize(word), mark)
+            kept[mark] = normalize(word)
+    return norm, kept
+
+
+def count_ptt_keywords(text: str) -> int:
+    """文の中の「どうぞ」(トランシーバー式の合図。settings.PTT_KEYWORDS)の数。
+    「どうぞよろしく」など(PTT_NOT_KEYWORDS)は数えない。"""
+    pattern = _ptt_pattern()
+    if pattern is None:
+        return 0
+    norm, _ = _ptt_parts(text)
+    return len(pattern.findall(norm))
+
+
+def strip_ptt_keywords(text: str) -> str:
+    """合図の「どうぞ」を除いた文(normalize したもの)。合図だけなら ""。"""
+    pattern = _ptt_pattern()
+    norm, kept = _ptt_parts(text)
+    if pattern is not None:
+        norm = pattern.sub("", norm)
+    for mark, word in kept.items():
+        norm = norm.replace(mark, word)
+    return norm

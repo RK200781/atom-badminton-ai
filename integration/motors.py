@@ -141,12 +141,17 @@ class PythonCanPort:
         try:
             self._bus = can.Bus(interface=interface, channel=channel, bitrate=bitrate)
         except Exception as e:
+            if interface == "pcan":
+                hint = ("PCAN-USB が挿さっているか、デバイスマネージャーの「CAN-Hardware」に出ているかを確認してください"
+                        "(出ていなければ PEAK の Device Driver Setup を入れる)。2 台目以降なら --can-channel PCAN_USBBUS2 など。"
+                        "PCAN-View など他のプログラムが使っていないかも確認してください。")
+            else:
+                hint = ("USB がつながっているか、デバイスマネージャーの「ポート(COM と LPT)」で番号を確認し、"
+                        "違っていれば --can-channel COM番号@115200 で指定してください。"
+                        "PCAN-USB(XCAN-USB など)なら --can-interface pcan を付けてください。"
+                        "ノートブックなど他のプログラムがポートを使っていないかも確認してください。")
             raise ConnectionError(
-                f"USB-CAN({channel})を開けませんでした({type(e).__name__}: {e})。"
-                "USB がつながっているか、デバイスマネージャーの「ポート(COM と LPT)」で番号を確認し、"
-                "違っていれば --can-channel COM番号@115200 で指定してください。"
-                "ノートブックなど他のプログラムがポートを使っていないかも確認してください。"
-            ) from e
+                f"USB-CAN({interface} {channel})を開けませんでした({type(e).__name__}: {e})。" + hint) from e
         log.info("CAN を開きました: %s %s %d bps", interface, channel, bitrate)
 
     def send(self, arbitration_id: int, data: bytes) -> None:

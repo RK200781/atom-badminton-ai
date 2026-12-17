@@ -4,6 +4,7 @@
 モーター(yaw=105、pitch=104)のフィードバックを読むだけの調査用スクリプト。**CAN には何も送らない**(モーターは動かない)。
 
     python integration\\motor_probe.py --can-channel COM4@115200
+    python integration\\motor_probe.py --can-interface pcan          PCAN-USB(XCAN-USB)のとき
     python integration\\motor_probe.py --can-channel COM4@115200 --seconds 60
 
 0.5 秒ごとに、モーターが返している 角度(生の値)・原点からの角度・速度・電流・温度・エラーを表示する。
@@ -32,13 +33,15 @@ def decode(data: bytes):
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="モーターのフィードバックを読むだけ(何も送らない)")
+    p.add_argument("--can-interface", default=config.CAN_INTERFACE, choices=config.CAN_INTERFACES)
     p.add_argument("--can-channel", default=config.CAN_CHANNEL)
     p.add_argument("--seconds", type=float, default=30.0, help="読む時間(既定 30 秒。Ctrl+C でも終了)")
     args = p.parse_args(argv)
 
     import can
-    bus = can.Bus(interface=config.CAN_INTERFACE, channel=args.can_channel, bitrate=config.CAN_BITRATE)
-    print(f"CAN を開きました({args.can_channel})。何も送らずに {args.seconds:.0f} 秒読みます。", flush=True)
+    channel = config.can_channel_for(args.can_interface, args.can_channel)
+    bus = can.Bus(interface=args.can_interface, channel=channel, bitrate=config.CAN_BITRATE)
+    print(f"CAN を開きました({args.can_interface} {channel})。何も送らずに {args.seconds:.0f} 秒読みます。", flush=True)
     latest, counts, others = {}, {}, 0
     end = time.monotonic() + args.seconds
     next_print = time.monotonic() + 0.5

@@ -15,6 +15,12 @@
       start_launcher を受け付けない(プログラムから送った文をきっかけに発射が始まらないように)。
       返事までの秒数は、選手の発話への返事(LinkMonitor)と、知らせへの声かけ(notice_latencies)に分けて測る
 
+トランシーバー式(ptt=True。auto_main.py の既定):Whisper が「どうぞ」を聞き取ったら Gemini に話しかけ始め
+(live.open_turn)、もう一度「どうぞ」で話し終わり(live.close_turn)。その間の声だけが Gemini に届く。
+1 つの発話に「どうぞ」が 2 回あれば、その発話だけを送ってすぐ閉じる。スピーカーが鳴っていた間の「どうぞ」は
+Gemini 自身の声とみなして無視する。閉じる「どうぞ」が PTT_MAX_OPEN_SEC 秒聞き取れなければ自動で閉じる。
+返事を待つ見張り(LinkMonitor)には、閉じたときに 1 つの発話として渡す(Gemini に届いていない声で「返事が来ない」としない)。
+
 発射機のコードは import しない。メインループ(auto_main.py)で次のように使う:
 
     for item in assistant.poll():
@@ -29,7 +35,7 @@ import time
 from dataclasses import dataclass
 
 from . import settings
-from .commands import START, STOP, CommandResult
+from .commands import START, STOP, CommandResult, count_ptt_keywords, strip_ptt_keywords
 from .link import FALLBACK, MODE_LABELS, ONLINE, LinkMonitor
 from .live import ACTIVE, CONNECTED, DISCONNECTED, HEARD, IDLE, INTERRUPTED, REPLY, TOOL, TURN_DONE, LiveStatus
 
@@ -79,11 +85,17 @@ class AssistantStatus:
     last_notice_latency: float = None   # 知らせを送ってから声かけの声が届き始めるまで(秒)
     interruptions: int = 0      # Gemini の声が途中で止まった回数
     noise_interruptions: int = 0    # そのうち、選手の言葉が聞き取れなかったもの(打球音・息づかいで止まったとみられる)
+    ptt: bool = False           # トランシーバー式
+    ptt_open: bool = False      # 「どうぞ」で話しかけている途中
+    ptt_left_sec: float = None  # 話しかけ中なら、自動で閉じるまでの秒数
 
     @property
     def sending_label(self) -> str:
         if self.live is None:
             return "声は外部に送っていません"
+        if self.ptt:
+            return "話しかけ中:声を Google に送信中(「どうぞ」で終わり)" if self.ptt_open \
+                else "「どうぞ」で話しかける(声は送っていません)"
         return "声を Google に送信中" if self.sending else "声は送っていません"
 
 
@@ -106,7 +118,7 @@ def gemini_start_refusal(last_voice, last_sound, now: float, max_latency: float,
 
 class VoiceAssistant:
     def __init__(self, pipeline, live=None, monitor: LinkMonitor = None, announcer=None, player=None,
-                 event_log=None, clock=time.monotonic, start_max_latency_sec: float = 3.0):
+                 event_log=None, clock=time.monotonic, start_max_latency_sec: float = 3.0, ptt: bool = False):
         """start_max_latency_sec:Gemini のスタートを受け付ける、選手の声からの秒数の上限
         (auto_main.py は config.VOICE_START_MAX_LATENCY_SEC を渡す。Whisper のスタートと同じ)。"""
         self.pipeline = pipeline
@@ -127,6 +139,12 @@ class VoiceAssistant:
         self.last_notice_latency = None
         self.interruptions = 0
         self.noise_interruptions = 0
+        self.ptt = ptt and live is not None
+        self._ptt_open_t = None     # 話しかけ始めた時刻(閉じていれば None)
+        self._ptt_start = None      # 話しかけ始めた発話の始まり(LinkMonitor に渡す)
+        self._ptt_end = None        # 最後の発話の終わり
+        self._ptt_texts = []        # 話しかけている間に Whisper が聞き取った文
+        self._ptt_closed_t = None   # 最後に閉じた時刻(Gemini のスタートを受け付けるかの判断に使う)
         self._heard = ""            # 今の会話の、聞き取った文(少しずつ届くのをつなげる)
         self._reply = ""
         self.last_heard = self.last_reply = self.last_note = ""
@@ -172,6 +190,8 @@ class VoiceAssistant:
                     items.append(item)
         for r in self.pipeline.results():
             items.append(self._on_whisper(r))
+        if self._ptt_open_t is not None and self._clock() - self._ptt_open_t >= settings.PTT_MAX_OPEN_SEC:
+            self._ptt_close(f"閉じる「どうぞ」が {settings.PTT_MAX_OPEN_SEC:.0f} 秒聞き取れなかった")
         if self.uses_gemini:
             changes.extend(self.monitor.tick(self._clock()))
         for c in changes:
@@ -199,7 +219,7 @@ class VoiceAssistant:
         """知らせを送ってよいか:Gemini Live につながっていて、Gemini も選手も話していない。"""
         if not self.uses_gemini or self.mode != ONLINE or not getattr(self.live, "connected", False):
             return False
-        if self._notice_active or getattr(self.live, "speaking", False):
+        if self._notice_active or getattr(self.live, "speaking", False) or self._ptt_open_t is not None:
             return False
         if self.player is not None and getattr(self.player, "playing", False):
             return False
@@ -247,7 +267,10 @@ class VoiceAssistant:
             last_note=self.last_note,
             sending=self.uses_gemini and bool(getattr(self.live, "sending", False)),
             last_notice_latency=self.last_notice_latency, interruptions=self.interruptions,
-            noise_interruptions=self.noise_interruptions)
+            noise_interruptions=self.noise_interruptions, ptt=self.ptt and self.uses_gemini,
+            ptt_open=self._ptt_open_t is not None,
+            ptt_left_sec=None if self._ptt_open_t is None
+            else max(0.0, settings.PTT_MAX_OPEN_SEC - (self._clock() - self._ptt_open_t)))
 
     # ---- 内部 ----
 
@@ -257,6 +280,7 @@ class VoiceAssistant:
             self._log("接続", "Gemini Live につながりました")
             return m.on_connected(ev.time), None
         if ev.kind == DISCONNECTED:
+            self._ptt_reset("Gemini Live が切れた")
             self._log("切断", ("予定どおり(すぐつなぎ直す):" if ev.planned else "") + ev.text)
             return m.on_disconnected(ev.time, ev.text, ev.planned), None
         if ev.kind == IDLE:
@@ -311,6 +335,11 @@ class VoiceAssistant:
             last_voice = self.pipeline.last_voice_time()
             if call.kind == START:
                 last_sound = getattr(self.player, "last_sound_time", None) if self.player is not None else None
+                if self.ptt and self._ptt_closed_t is not None:
+                    # トランシーバー式:Gemini に届くのは「どうぞ」の間の声だけ(スピーカーの声は届かない)。
+                    # 秒数は話しかけ終わり(閉じた時刻)から数える
+                    last_voice = max(last_voice or self._ptt_closed_t, self._ptt_closed_t)
+                    last_sound = None
                 refusal = gemini_start_refusal(last_voice, last_sound, ev.time, self.start_max_latency_sec)
                 if not refusal and self._notice_active:
                     refusal = "装置からの知らせへの返事の途中なので、始めません(声で「始めて」と言ってください)"
@@ -337,7 +366,10 @@ class VoiceAssistant:
             return item
         if self.uses_gemini and r.text:
             u = r.utterance
-            self.monitor.on_user_speech(u.speech_end_time - u.speech_sec, u.speech_end_time, r.text)
+            if self.ptt:
+                self._ptt_on_text(r)
+            else:
+                self.monitor.on_user_speech(u.speech_end_time - u.speech_sec, u.speech_end_time, r.text)
         kind = r.command.kind
         if kind == STOP:
             item.command = VoiceCommand(command=r.command, text=r.text, latency_sec=r.latency_sec,
@@ -352,9 +384,78 @@ class VoiceAssistant:
                                             source=SOURCE_WHISPER)
         return item
 
+    # ---- トランシーバー式 ----
+
+    def _ptt_on_text(self, r) -> None:
+        u = r.utterance
+        start = u.finalized_time - u.duration_sec      # 区切った音の始まり(受け取った時刻の物差し)
+        n = count_ptt_keywords(r.text)
+        if n and self._ptt_echo(start, u.speech_end_time):
+            log.info("「%s」の「どうぞ」はスピーカーの音と重なっていたので、無視します(Gemini 自身の声かもしれない)。", r.text)
+            self._log("合図", f"「{r.text}」:スピーカーの音と重なっていたので無視")
+            n = 0
+        if self._ptt_open_t is not None:
+            self._ptt_texts.append(r.text)
+            self._ptt_end = u.speech_end_time
+            if n:
+                self._ptt_close("「どうぞ」")
+            return
+        if not n:
+            return
+        if self.mode != ONLINE or not getattr(self.live, "connected", False):
+            self.last_note = "「どうぞ」が聞こえましたが、Gemini につながっていません(スタート・ストップは使えます)"
+            log.info("%s。", self.last_note)
+            return
+        if not self.live.open_turn(start - settings.PTT_PREROLL_SEC):
+            self.last_note = "「どうぞ」が聞こえましたが、Gemini に話しかけられませんでした"
+            return
+        now = self._clock()
+        self._ptt_open_t, self._ptt_start, self._ptt_end, self._ptt_texts = now, start, u.speech_end_time, [r.text]
+        self.last_note = "話しかけ中(もう一度「どうぞ」で終わり)"
+        log.info("「%s」:Gemini に話しかけ始めます。", r.text)
+        self._log("合図", f"話しかけ始め「{r.text}」")
+        if n >= 2:
+            self._ptt_close("1 つの発話に「どうぞ」が 2 回")
+
+    def _ptt_echo(self, start: float, end: float) -> bool:
+        p, m = self.player, settings.PTT_ECHO_MARGIN_SEC
+        if p is None:
+            return False
+        between = getattr(p, "sound_between", None)
+        if between is not None:
+            return bool(between(start - m, end + m))
+        last = getattr(p, "last_sound_time", None)
+        return last is not None and last >= start - m
+
+    def _ptt_close(self, why: str) -> None:
+        if self._ptt_open_t is None:
+            return
+        self.live.close_turn()
+        now = self._clock()
+        text = " ".join(self._ptt_texts)
+        self._ptt_closed_t = now
+        # 返事を待つのは、合図のほかに言葉があったときだけ(Gemini は「どうぞ」だけには返事をしない)
+        self.monitor.on_user_speech(self._ptt_start, self._ptt_end, strip_ptt_keywords(text))
+        self.last_note = f"話しかけ終わり({why})。Gemini の返事を待っています"
+        log.info("Gemini への話しかけ終わり(%s):「%s」", why, text)
+        self._log("合図", f"話しかけ終わり({why})「{text}」")
+        self._ptt_open_t = None
+        self._ptt_texts = []
+
+    def _ptt_reset(self, why: str) -> None:
+        """切れたとき:Gemini 側の話しかけはもう無いので、閉じたことにするだけ(close_turn は送らない)。"""
+        if self._ptt_open_t is None:
+            return
+        self._log("合図", f"話しかけを取りやめ({why})")
+        self.last_note = f"話しかけを取りやめました({why})"
+        self._ptt_open_t = None
+        self._ptt_texts = []
+
     def _apply(self, change) -> None:
         log.warning("音声:%s ― %s", MODE_LABELS[change.mode], change.reason)
         self._log("切り替え", f"{MODE_LABELS[change.mode]}:{change.reason}")
+        if change.mode == FALLBACK:
+            self._ptt_reset(change.reason)
         if change.reconnect and self.live is not None:
             self.live.reconnect(change.reason)
         if change.announce:

@@ -21,10 +21,18 @@ StickS3 の音声が届いていないときはつながない(Gemini は何も�
 音声が GEMINI_LIVE_IDLE_SEC 秒届かなければ自分から切り、IDLE のイベントを出して音声が戻るのを待つ。
 戻ったら ACTIVE を出してつなぎ直す(知らせはしない。声を送っていないことは画面に出す)。
 
+トランシーバー式(ptt=True。auto_main.py の既定):Gemini の自動の話し始め・話し終わりの判定を切り、
+選手が「どうぞ」と言った間(open_turn 〜 close_turn)の声だけを送る(activity_start / activity_end)。
+それ以外の間は、マイクの音の代わりに無音を送る(何も送らないと約 120 秒で切られるため)。
+Gemini の返事の間は送っていないので、スピーカーから出た Gemini 自身の声で返事が止まることはない。
+「どうぞ」は Whisper が聞き取ってから分かる(約 1 秒遅れる)ので、受け取った音を PTT_BUFFER_SEC 秒取っておき、
+open_turn(since) で since 以降の音から送る(一息で「どうぞ、メニュー作って」と言っても届く)。
+
 **API キーは、画面・ログ・イベントの文に出さない**(llm.redact で伏せ字にする)。
 """
 
 import asyncio
+import collections
 import logging
 import queue
 import threading
@@ -120,7 +128,8 @@ class LiveStatus:
 
 
 def build_live_config(handle: str = None, system_prompt: str = settings.GEMINI_LIVE_SYSTEM_PROMPT,
-                      language: str = settings.GEMINI_LIVE_LANGUAGE, voice: str = settings.GEMINI_LIVE_VOICE) -> dict:
+                      language: str = settings.GEMINI_LIVE_LANGUAGE, voice: str = settings.GEMINI_LIVE_VOICE,
+                      ptt: bool = False) -> dict:
     """client.aio.live.connect(config=...) に渡す設定(google-genai は dict でも受け付ける)。"""
     config = {
         "response_modalities": ["AUDIO"],
@@ -131,6 +140,12 @@ def build_live_config(handle: str = None, system_prompt: str = settings.GEMINI_L
         "context_window_compression": {"sliding_window": {}},
         "session_resumption": {"handle": handle} if handle else {},
     }
+    if ptt:
+        # 話し始め・話し終わりはこちらから送る(activity_start / activity_end)。その間の音だけを選手の発話にする
+        # (aistudio.google.com/docs/live-api/capabilities で確認、2026-12-16)
+        config["realtime_input_config"] = {"automatic_activity_detection": {"disabled": True},
+                                           "turn_coverage": "TURN_INCLUDES_ONLY_ACTIVITY"}
+        config["system_instruction"] = system_prompt + settings.GEMINI_PTT_PROMPT
     speech = {}
     if language:
         speech["language_code"] = language
@@ -148,6 +163,10 @@ def default_connect(cfg: GeminiConfig, config: dict):
     return client.aio.live.connect(model=cfg.live_model, config=config)
 
 
+_ACTIVITY_START = object()     # 送る列に入れる印(トランシーバー式の話し始め・話し終わり)
+_ACTIVITY_END = object()
+
+
 class _PlannedEnd(Exception):
     """GoAway を受け取った(予定どおりの切断)。"""
 
@@ -156,9 +175,13 @@ class GeminiLive:
     def __init__(self, cfg: GeminiConfig, on_audio_out=None, on_interrupted=None, connect=None,
                  clock=time.monotonic, retry_sec=settings.GEMINI_LIVE_RETRY_SEC,
                  connect_timeout_sec=settings.GEMINI_LIVE_CONNECT_TIMEOUT_SEC,
-                 idle_sec=settings.GEMINI_LIVE_IDLE_SEC, resume_sec=settings.GEMINI_LIVE_RESUME_SEC):
-        """idle_sec=None なら、音声が届いているかを見ずにつなぐ(テスト用)。"""
+                 idle_sec=settings.GEMINI_LIVE_IDLE_SEC, resume_sec=settings.GEMINI_LIVE_RESUME_SEC,
+                 ptt: bool = False):
+        """idle_sec=None なら、音声が届いているかを見ずにつなぐ(テスト用)。ptt=True ならトランシーバー式。"""
         self.cfg = cfg
+        self.ptt = ptt
+        self._turn_open = False     # トランシーバー式で、選手の声を送っている間(ループのスレッドが書く)
+        self._buffer = collections.deque()  # (受け取った時刻, bytes)。トランシーバー式のときだけ
         self._on_audio_out = on_audio_out
         self._on_interrupted = on_interrupted
         self._connect = connect or default_connect
@@ -268,8 +291,47 @@ class GeminiLive:
 
     @property
     def sending(self) -> bool:
-        """今、声を Google に送っているか(つながっている間は、StickS3 の音声をすべて送る)。"""
-        return self._session is not None
+        """今、声を Google に送っているか(トランシーバー式なら「どうぞ」の間だけ。それ以外はつながっている間ずっと)。"""
+        return self._session is not None and (not self.ptt or self._turn_open)
+
+    @property
+    def turn_open(self) -> bool:
+        return self._turn_open
+
+    def open_turn(self, since: float) -> bool:
+        """トランシーバー式:話し始め。取っておいた音のうち since(clock)以降から送る。つながっていなければ False。"""
+        return self._turn_call(self._open_turn_in_loop, since)
+
+    def close_turn(self) -> bool:
+        """トランシーバー式:話し終わり(Gemini が返事を始める)。開いていなければ何もしない。"""
+        return self._turn_call(self._close_turn_in_loop)
+
+    def _turn_call(self, fn, *args) -> bool:
+        loop = self._loop
+        if not self.ptt or self._session is None or loop is None:
+            return False
+        try:
+            loop.call_soon_threadsafe(fn, *args)
+        except RuntimeError:
+            return False
+        return True
+
+    def _open_turn_in_loop(self, since: float) -> None:
+        q = self._audio_q
+        if q is None or self._turn_open:
+            return
+        self._turn_open = True
+        q.put_nowait(_ACTIVITY_START)
+        for t, data in self._buffer:
+            if t >= since:
+                q.put_nowait(data)
+
+    def _close_turn_in_loop(self) -> None:
+        q = self._audio_q
+        if q is None or not self._turn_open:
+            return
+        self._turn_open = False
+        q.put_nowait(_ACTIVITY_END)
 
     def events(self):
         while True:
@@ -286,24 +348,31 @@ class GeminiLive:
 
     def feed_audio(self, samples) -> None:
         """StickS3 の音(int16・16kHz)を送る。つながっていなければ捨てる。"""
-        self._last_audio = self._clock()
+        now = self._last_audio = self._clock()
         loop, q = self._loop, self._audio_q
         if self._session is None or loop is None or q is None:
             return
         data = np.asarray(samples, "<i2").tobytes()
         try:
-            loop.call_soon_threadsafe(self._enqueue, q, data)
+            loop.call_soon_threadsafe(self._enqueue, q, data, now)
         except RuntimeError:
             pass
 
-    def _enqueue(self, q, data) -> None:
-        if q.qsize() >= settings.GEMINI_LIVE_AUDIO_QUEUE_MAX:
-            try:
-                q.get_nowait()
-                with self._lock:
-                    self._status.audio_dropped += 1
-            except asyncio.QueueEmpty:
-                pass
+    def _enqueue(self, q, data, now=None) -> None:
+        if self.ptt:
+            # 取っておく(「どうぞ」が分かってから、その前の声も送れるように)
+            self._buffer.append((now, data))
+            while self._buffer and now - self._buffer[0][0] > settings.PTT_BUFFER_SEC:
+                self._buffer.popleft()
+            if not self._turn_open:
+                data = bytes(len(data))     # 選手が話しかけていない間は、無音を送る(つながりを保つため)
+        limit = settings.GEMINI_LIVE_AUDIO_QUEUE_MAX
+        if self.ptt:    # 話し始めに、取っておいた音をまとめて入れるので、その分は捨てない
+            limit += int(settings.PTT_BUFFER_SEC * settings.SAMPLE_RATE / settings.UDP_AUDIO_SAMPLES)
+        if q.qsize() >= limit and isinstance(q._queue[0], bytes):   # 話し始め・話し終わりの印は捨てない
+            q.get_nowait()
+            with self._lock:
+                self._status.audio_dropped += 1
         q.put_nowait(data)
 
     # ---- 結果を返す(メインスレッドから) ----
@@ -413,12 +482,14 @@ class GeminiLive:
         self._idle_drop = False
         self._drop_ev = asyncio.Event()
         self._drop_reason = ""
-        cm = self._connect(self.cfg, build_live_config(self._handle))
+        cm = self._connect(self.cfg, build_live_config(self._handle, ptt=self.ptt))
         session = await asyncio.wait_for(cm.__aenter__(), self._connect_timeout)
         try:
             self._connection += 1
             self._audio_q = asyncio.Queue()
             self._session = session
+            self._turn_open = False
+            self._buffer.clear()
             self._status_connections_changed = True
             self._turn_replied = False
             now = self._clock()
@@ -460,8 +531,17 @@ class GeminiLive:
     async def _send_loop(self, session) -> None:
         q = self._audio_q
         while True:
-            chunks = [await q.get()]
-            while len(chunks) < settings.GEMINI_LIVE_SEND_MAX_PACKETS and not q.empty():
+            item = await q.get()
+            if item is _ACTIVITY_START:
+                await session.send_realtime_input(activity_start={})
+                continue
+            if item is _ACTIVITY_END:
+                await session.send_realtime_input(activity_end={})
+                continue
+            chunks = [item]
+            # 話し始め・話し終わりの印を追い越さないよう、続いている音だけをまとめる
+            while len(chunks) < settings.GEMINI_LIVE_SEND_MAX_PACKETS and not q.empty() \
+                    and isinstance(q._queue[0], bytes):
                 chunks.append(q.get_nowait())
             await session.send_realtime_input(audio={"data": b"".join(chunks),
                                                      "mime_type": f"audio/pcm;rate={settings.SAMPLE_RATE}"})

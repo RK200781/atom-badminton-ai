@@ -404,5 +404,25 @@ class MotorControllerTest(unittest.TestCase):
         self.assertFalse(motors.running)
 
 
+
+class CanInterfaceTest(unittest.TestCase):
+    """--can-interface(slcan / pcan)。"""
+
+    def test_channel_for(self):
+        self.assertEqual(config.can_channel_for("slcan", "COM4@115200"), "COM4@115200")
+        self.assertEqual(config.can_channel_for("pcan", "COM4@115200"), "PCAN_USBBUS1")   # 既定のままなら PCAN の 1 台目
+        self.assertEqual(config.can_channel_for("pcan", "PCAN_USBBUS2"), "PCAN_USBBUS2")
+
+    def test_args(self):
+        import auto_main
+        import main as manual
+        a = auto_main.parse_args(["--can-interface", "pcan"])
+        self.assertEqual((a.can_interface, config.can_channel_for(a.can_interface, a.can_channel)),
+                         ("pcan", "PCAN_USBBUS1"))
+        self.assertEqual(auto_main.parse_args([]).can_interface, "slcan")
+        self.assertEqual(manual.parse_args(["--can-interface", "pcan"]).can_interface, "pcan")
+        with self.assertRaises(SystemExit):
+            auto_main.parse_args(["--can-interface", "socketcan"])
+
 if __name__ == "__main__":
     unittest.main()
