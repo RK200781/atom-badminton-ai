@@ -9,24 +9,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gemini_window as gw  # noqa: E402
-from test_voice_ptt import AssistantPttTest, said  # noqa: E402
+import test_voice_ptt as ptt  # noqa: E402   (クラスを名前で読み込むと、そのテストがここでも走ってしまう)
 from voice.assistant import LOG_HEARD, LOG_REPLY  # noqa: E402
 from voice.live import HEARD, REPLY, TURN_DONE, LiveEvent  # noqa: E402
 
 
 class GeminiLogTest(unittest.TestCase):
-    make = AssistantPttTest.make
-    hear = AssistantPttTest.hear
+    make = ptt.AssistantPttTest.make
+    hear = ptt.AssistantPttTest.hear
 
     def conversation(self):
         a = self.make()
         self.now = 2.0
-        self.hear(a, said("どうぞ", end=1.0))
+        self.hear(a, ptt.said("どうぞ", end=1.0))
         self.now = 4.0
-        self.hear(a, said("メニューを作って", end=3.0))
+        self.hear(a, ptt.said("メニューを作って", end=3.0))
         talking = a.status()
         self.now = 6.0
-        self.hear(a, said("どうぞ", end=5.0))
+        self.hear(a, ptt.said("どうぞ", end=5.0))
         for kind, text in ((HEARD, "メニューを作って"), (REPLY, ""), (REPLY, "はい、作りますね"), (TURN_DONE, "")):
             self.live.queue.append(LiveEvent(kind=kind, time=self.now, text=text))
         a.poll()

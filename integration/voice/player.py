@@ -8,6 +8,8 @@
     player.beep(2)                          # 短い通知音を 2 回(VOICEVOX が使えないときの知らせ)
     player.last_sound_time                  # 最後に音を鳴らした時刻(マイクが拾った声と区別するため)
     player.sound_between(t0, t1)            # t0〜t1 のどこかで音を鳴らしていたか(「どうぞ」が Gemini の声でないか)
+    player.stalled(now)                     # 鳴らす音があるのに、スピーカーの再生が止まっているか
+    player.restart()                        # 再生をやり直す(鳴らす音は捨てない)
     player.stop()
 
 スピーカーが使えなくても例外にしない(error に理由を入れ、音は捨てる。発射機の操作はそのまま)。
@@ -71,6 +73,8 @@ class AudioPlayer:
         self.last_sound_time = None     # 最後に音を鳴らした時刻(clock。まだなら None)
         self._spans = collections.deque(maxlen=64)  # 鳴らしていた間 [始め, 終わり](clock)
         self.error = ""
+        self.last_callback_time = None  # スピーカーから最後に「次の音をください」と呼ばれた時刻(再生が動いている印)
+        self._queued_since = None       # 鳴らす音が溜まり始めた時刻(再生が止まっているかの判断に使う)
 
     def start(self) -> bool:
         try:
@@ -84,6 +88,10 @@ class AudioPlayer:
             return False
 
     def stop(self) -> None:
+        self._close_stream()
+        self.clear()
+
+    def _close_stream(self) -> None:
         stream, self._stream = self._stream, None
         if stream is not None:
             try:
@@ -91,13 +99,32 @@ class AudioPlayer:
                 stream.close()
             except Exception:
                 pass
-        self.clear()
+
+    def restart(self) -> bool:
+        """再生をやり直す(スピーカーの再生が止まったとき)。鳴らす音は捨てない。"""
+        self._close_stream()
+        self.error = ""
+        self.last_callback_time = None
+        with self._lock:
+            self._queued_since = self._clock() if self._chunks else None
+        return self.start()
+
+    def stalled(self, now: float, sec: float = None) -> bool:
+        """鳴らす音が溜まっているのに、sec 秒以上スピーカーの再生が進んでいない(音が鳴らない)か。"""
+        sec = settings.PLAYBACK_STALL_SEC if sec is None else sec
+        with self._lock:
+            if not self._chunks or self._queued_since is None:
+                return False
+            since = max(self._queued_since, self.last_callback_time or self._queued_since)
+        return now - since > sec
 
     def play(self, samples, rate: int) -> None:
         data = resample(np.asarray(samples, np.int16), rate, self.rate)
         if data.size == 0:
             return
         with self._lock:
+            if not self._chunks:
+                self._queued_since = self._clock()
             self._chunks.append(data)
 
     def beep(self, count: int) -> None:
@@ -110,6 +137,7 @@ class AudioPlayer:
         with self._lock:
             self._chunks.clear()
             self._offset = 0
+            self._queued_since = None
 
     def sound_between(self, t0: float, t1: float) -> bool:
         """t0〜t1(clock)のどこかで音を鳴らしていたか。"""
@@ -123,6 +151,7 @@ class AudioPlayer:
 
     def _callback(self, outdata, frames, time_info, status) -> None:
         out = outdata.reshape(-1)
+        self.last_callback_time = self._clock()
         filled = 0
         with self._lock:
             while filled < frames and self._chunks:

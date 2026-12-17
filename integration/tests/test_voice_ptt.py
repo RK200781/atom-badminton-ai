@@ -182,7 +182,7 @@ class AssistantPttTest(unittest.TestCase):
         self.assertFalse(st.ptt_open)
         self.assertIn("声は送っていません", st.sending_label)
         p = self.monitor._pending                                # 返事を待つのは閉じてから(全体を 1 つの発話として)
-        self.assertEqual((p.end, p.text), (25.0, normalize("練習メニューを作って")))
+        self.assertEqual((p.end, p.text), (26.0, normalize("練習メニューを作って")))   # 閉じた時刻から数える
 
     def test_one_breath(self):
         a = self.make()

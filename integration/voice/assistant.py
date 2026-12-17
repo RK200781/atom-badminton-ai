@@ -162,6 +162,9 @@ class VoiceAssistant:
         self.last_heard = self.last_reply = self.last_note = ""
         # 状態ウィンドウ(gemini_window.py)に出す、最近の会話のログ。選手が、声が届いているか見る用
         self.recent_log = collections.deque(maxlen=RECENT_LOG_MAX)
+        self._speaker_stalled = False   # スピーカーの再生が止まっている(声があるのに鳴っていない)
+        self._speaker_retry_t = None    # 最後に再生をやり直した時刻
+        self.speaker_stalls = 0
 
     @property
     def uses_gemini(self) -> bool:
@@ -213,7 +216,30 @@ class VoiceAssistant:
         if self.monitor.latency_count != measured:
             lat = self.monitor.last_reply_latency
             self._log("返事まで", f"話し終わりから返事が届き始めるまで {lat:.2f} 秒", latency=lat)
+        self._check_speaker()
         return items
+
+    def _check_speaker(self) -> None:
+        """鳴らす声があるのにスピーカーの再生が止まっていたら、記録して再生をやり直す(声は捨てない)。"""
+        p = self.player
+        stalled = getattr(p, "stalled", None)
+        if stalled is None:
+            return
+        now = self._clock()
+        if stalled(now):
+            if not self._speaker_stalled:
+                self._speaker_stalled = True
+                self.speaker_stalls += 1
+                self._log("スピーカー", "声があるのに再生が止まっています。再生をやり直します"
+                                        "(スピーカーの接続・Windows の出力先を確認)")
+                log.warning("スピーカーの再生が止まっています。再生をやり直します。")
+            if self._speaker_retry_t is None or now - self._speaker_retry_t >= settings.PLAYBACK_RESTART_INTERVAL_SEC:
+                self._speaker_retry_t = now
+                p.restart()
+        elif self._speaker_stalled and getattr(p, "last_callback_time", None) is not None:
+            self._speaker_stalled = False
+            self._log("スピーカー", "再生が戻りました")
+            log.info("スピーカーの再生が戻りました。")
 
     def report(self, cmd: VoiceCommand, action) -> None:
         """VoiceControl が指示を処理した結果。Gemini の指示なら、結果を Gemini に返す。"""
@@ -340,7 +366,7 @@ class VoiceAssistant:
             if self._notice_active and self._notice_tag:
                 self._notice_replies.append((self._notice_tag, self._reply.strip()))
             self._notice_active, self._notice_tag = False, ""
-            self._finish_turn("(途中で止めた)" if ev.kind == INTERRUPTED else "")
+            self._finish_turn("(途中で止めた)" if ev.kind == INTERRUPTED else "", getattr(ev, "audio_sec", None))
             return None, None
         if ev.kind == TOOL:
             m.on_activity(ev.time, reply=True)
@@ -468,8 +494,10 @@ class VoiceAssistant:
         now = self._clock()
         text = " ".join(self._ptt_texts)
         self._ptt_closed_t = now
-        # 返事を待つのは、合図のほかに言葉があったときだけ(Gemini は「どうぞ」だけには返事をしない)
-        self.monitor.on_user_speech(self._ptt_start, self._ptt_end, strip_ptt_keywords(text))
+        # 返事を待つのは、合図のほかに言葉があったときだけ(Gemini は「どうぞ」だけには返事をしない)。
+        # 返事が来ない秒数は、閉じた時刻から数える(Gemini は閉じるまで返事をしない。最後の言葉から数えると、
+        # 30 秒で自動で閉じたときなどに、閉じた瞬間に「10 秒返事がない」となって切ってしまう。2026-12-17 の記録)
+        self.monitor.on_user_speech(self._ptt_start, max(now, self._ptt_end or now), strip_ptt_keywords(text))
         self.last_note = f"話しかけ終わり({why})。Gemini の返事を待っています"
         log.info("Gemini への話しかけ終わり(%s):「%s」", why, text)
         self._log("合図", f"話しかけ終わり({why})「{text}」")
@@ -498,14 +526,19 @@ class VoiceAssistant:
             if self.announcer is not None:
                 self.announcer.say(change.announce)
 
-    def _finish_turn(self, suffix: str) -> None:
+    def _finish_turn(self, suffix: str, audio_sec: float = None) -> None:
+        """返事が終わった。audio_sec:その返事で Gemini から届いた声の長さ(文字起こしはあるのに声が無い返事を見分ける)。"""
         heard, reply = self._heard.strip(), self._reply.strip()
+        if reply and audio_sec is not None and audio_sec <= 0:
+            suffix += "(声なし:Gemini から音声が届かなかった)"
+            log.warning("Gemini の返事「%s」は文字起こしだけで、声が届きませんでした。", reply)
         if heard:
             self.last_heard = heard
         if reply:
             self.last_reply = reply + suffix
         if heard or reply:
-            self._log("会話", f"聞き取り「{heard}」/ 返事「{reply}{suffix}」", recent=False)
+            audio = "" if audio_sec is None else f"(届いた声 {audio_sec:.1f} 秒)"
+            self._log("会話", f"聞き取り「{heard}」/ 返事「{reply}{suffix}」{audio}", recent=False)
             now = time.time()
             if heard:
                 self.recent_log.append((now, LOG_HEARD, heard))

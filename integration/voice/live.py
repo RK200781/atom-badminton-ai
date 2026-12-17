@@ -114,6 +114,7 @@ class LiveEvent:
     text: str = ""
     call: ToolCall = None
     planned: bool = False       # DISCONNECTED:予定どおりの切断(GoAway)ですぐつなぎ直す
+    audio_sec: float = None     # TURN_DONE / INTERRUPTED:その返事で届いた声の長さ [秒](分からなければ None)
 
 
 @dataclass
@@ -206,6 +207,7 @@ class GeminiLive:
         self._stopping = False
         self._status = LiveStatus(state=STATE_STOPPED if cfg.has_key else STATE_NO_KEY, model=cfg.live_model)
         self._turn_replied = False
+        self._turn_audio_bytes = 0      # 今の返事で届いた声の量(声が届かなかった返事を記録で見分けるため)
         self._status_connections_changed = False   # 直前の _run_connection() で一度でもつながったか
 
     # ---- メインスレッドから ----
@@ -492,6 +494,7 @@ class GeminiLive:
             self._buffer.clear()
             self._status_connections_changed = True
             self._turn_replied = False
+            self._turn_audio_bytes = 0
             now = self._clock()
             with self._lock:
                 self._status.connections += 1
@@ -584,6 +587,7 @@ class GeminiLive:
                 blob = getattr(part, "inline_data", None)
                 data = getattr(blob, "data", None) if blob is not None else None
                 if data:
+                    self._turn_audio_bytes += len(data)
                     if not self._turn_replied:
                         self._turn_replied = True
                         self._emit(REPLY)
@@ -592,17 +596,24 @@ class GeminiLive:
             if getattr(sc, "interrupted", False):
                 if self._on_interrupted is not None:
                     self._on_interrupted()
-                self._emit(INTERRUPTED)
+                self._emit(INTERRUPTED, audio_sec=self._take_turn_audio())
             if getattr(sc, "turn_complete", False):
                 self._turn_replied = False
-                self._emit(TURN_DONE)
+                self._emit(TURN_DONE, audio_sec=self._take_turn_audio())
         if getattr(msg, "go_away", None) is not None:
             raise _PlannedEnd()
 
     # ---- 共通 ----
 
-    def _emit(self, kind, text="", call=None, planned=False) -> None:
-        self._events.put(LiveEvent(kind=kind, time=self._clock(), text=text, call=call, planned=planned))
+    def _take_turn_audio(self) -> float:
+        """今の返事で届いた声の長さ [秒](16bit・GEMINI_OUTPUT_RATE)。数え直す。"""
+        sec = self._turn_audio_bytes / 2 / settings.GEMINI_OUTPUT_RATE
+        self._turn_audio_bytes = 0
+        return sec
+
+    def _emit(self, kind, text="", call=None, planned=False, audio_sec=None) -> None:
+        self._events.put(LiveEvent(kind=kind, time=self._clock(), text=text, call=call, planned=planned,
+                                   audio_sec=audio_sec))
 
     def _set(self, **kw) -> None:
         with self._lock:
