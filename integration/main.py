@@ -7,6 +7,8 @@
     python main.py --mock              偽物のモーターと Arduino +カメラ
     python main.py --no-camera         カメラを使わない
     python main.py --camera-file X.mp4 カメラの代わりに動画ファイルを使う
+    python main.py --reset-windows     画面を、覚えた位置ではなく最初の位置・大きさで開く
+画面はマウスで大きさを変えられ、別のディスプレイへも動かせる。終了するときの位置・大きさを覚えて、次はそこに開く。
 
 画面は2つ:発射機の操作画面(Launcher Control)と、カメラ映像(Camera)。
 カメラではシャトル(YOLO)と人(MediaPipe)を検出して表示・記録するが、発射は自動では行わない。
@@ -41,6 +43,7 @@ from feeder import FIRE_CONFIRMED, FIRE_PENDING, FIRE_UNCONFIRMED, Feeder, open_
 from launcher import Launcher, LauncherStatus
 from motors import MotorController, PythonCanPort
 from camera import CameraError
+from window_layout import WindowLayout
 
 log = logging.getLogger("launcher.main")
 
@@ -324,6 +327,8 @@ def parse_args(argv=None):
     parser.add_argument("--no-camera", action="store_true", help="カメラを使わない(発射機の操作だけ)")
     parser.add_argument("--camera-file", type=Path, default=None, metavar="VIDEO",
                         help="カメラの代わりに動画ファイルを使う(カメラなしで確認する用)")
+    parser.add_argument("--reset-windows", action="store_true",
+                        help="画面を、覚えた位置・大きさではなく最初の位置・大きさで開く(別のディスプレイを外したときなど)")
     parser.add_argument("--motor-trace", action="store_true",
                         help="モーターの制御の記録(角度・目標・速さ・電流)を logs/motor_trace_<日時>.csv に残す")
     return parser.parse_args(argv)
@@ -349,8 +354,14 @@ cv2.putText(WAITING_FRAME, "Waiting for the first camera frame... (see Launcher 
             (40, config.CAMERA_HEIGHT // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (220, 220, 220), 2)
 
 
-def open_camera_window() -> None:
-    """カメラ映像のウィンドウを、操作画面と重ならないよう右隣に開く(大きさはマウスで変えられる)。"""
+def open_camera_window(layout=None) -> None:
+    """カメラ映像のウィンドウを、操作画面と重ならないよう右隣に開く(大きさはマウスで変えられる)。
+
+    layout(window_layout.WindowLayout)があれば、覚えた位置・大きさで開く。
+    """
+    if layout is not None:
+        layout.open(config.CAMERA_WINDOW_NAME, config.CAMERA_WINDOW_POSITION, config.CAMERA_WINDOW_SIZE)
+        return
     cv2.namedWindow(config.CAMERA_WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(config.CAMERA_WINDOW_NAME, *config.CAMERA_WINDOW_SIZE)
     cv2.moveWindow(config.CAMERA_WINDOW_NAME, *config.CAMERA_WINDOW_POSITION)
@@ -407,6 +418,7 @@ def main(argv=None) -> int:
     camera_worker = None
     camera_note = "使わない(--no-camera)"
     camera_window_open = False
+    layout = WindowLayout("main", use_saved=not args.reset_windows)
     exit_code = 0
     try:
         # カメラは先に準備する(カメラが複数あるとき、コンソールで番号を選ぶことがあるため)。
@@ -422,11 +434,10 @@ def main(argv=None) -> int:
         launcher.start()
         if camera_worker is not None:
             camera_worker.start()  # 発射機の準備が終わってから始める(失敗したときに止める手間を省く)
-            open_camera_window()   # 映像が届く前から開いておく(届くまでは「待っています」と表示)
+            open_camera_window(layout)   # 映像が届く前から開いておく(届くまでは「待っています」と表示)
             camera_window_open = True
         screen = Screen()
-        cv2.namedWindow(config.WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
-        cv2.moveWindow(config.WINDOW_NAME, *config.WINDOW_POSITION)
+        layout.open(config.WINDOW_NAME, config.WINDOW_POSITION, (Screen.WIDTH, Screen.HEIGHT))
         while True:
             camera_status = camera_worker.status() if camera_worker is not None else camera_note
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
@@ -434,6 +445,7 @@ def main(argv=None) -> int:
                 frame = camera_worker.latest_frame()
                 cv2.imshow(config.CAMERA_WINDOW_NAME, frame if frame is not None else WAITING_FRAME)
             key = cv2.waitKey(config.UI_REFRESH_MS)
+            layout.track()
             if handle_key(launcher, key) == QUIT:
                 break
             if cv2.getWindowProperty(config.WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
@@ -458,6 +470,7 @@ def main(argv=None) -> int:
                 camera_worker.stop()
             except Exception as e:
                 log.error("カメラの終了処理でエラー: %s", e)
+        layout.save()
         cv2.destroyAllWindows()
     return exit_code
 

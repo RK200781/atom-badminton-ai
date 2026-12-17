@@ -24,7 +24,7 @@ import config
 from aiming import AimModel, AimSolution
 from catch_label import estimate_catch
 from feedback import HELP_TEXT, parse_command
-from shots import QUICK_LABEL_TEXT, Shot, ShotLog
+from shots import MODE_BEGINNER, MODE_LABELS, MODE_NORMAL, QUICK_LABEL_TEXT, Shot, ShotLog
 from speed_learn import SpeedLearnPlan, SpeedLearnStatus
 
 log = logging.getLogger("launcher.auto")
@@ -36,6 +36,12 @@ REASON_NO_PITCH = "強さが 0 なので pitch が決まっていません"
 REASON_NOT_SETTLED = "狙いを合わせている途中です"
 REASON_MOTORS_STOPPED = "モーターの保持ループが止まっています"
 REASON_SPEED_LEARN_DONE = "速度学習は全部の強さで集まりました"
+
+
+def custom_output(feeder) -> bool:
+    """ローラーが、強さ 1〜3 の決まった出力ではない出力(初心者モードの出力)で回る設定か。"""
+    speed, percent = feeder.speed, getattr(feeder, "percent", None)
+    return speed in (1, 2, 3) and percent is not None and percent != config.ROLLER_POWER_PERCENT[speed]
 
 
 @dataclass
@@ -55,6 +61,7 @@ class AutoStatus:
     judging_ids: List[int] = field(default_factory=list)   # 自動判定の途中の発射の番号
     speed_pending: bool = False          # 人を見つけたら強さを自動で決める(声の「スタート」の後)
     speed_learn: Optional[SpeedLearnStatus] = None   # 速度学習版のときの進み具合
+    beginner: bool = False               # 初心者モード(False なら通常モード)
 
 
 @dataclass
@@ -68,7 +75,7 @@ class _PendingCatch:
 
 class AutoController:
     def __init__(self, launcher, shot_log: ShotLog, model: Optional[AimModel] = None, video=None,
-                 clock=time.monotonic, speed_learn: Optional[SpeedLearnPlan] = None):
+                 clock=time.monotonic, speed_learn: Optional[SpeedLearnPlan] = None, beginner: bool = False):
         self.launcher = launcher
         self.shot_log = shot_log
         self.model = model or AimModel()
@@ -100,6 +107,14 @@ class AutoController:
         self._speed_learn_status: Optional[SpeedLearnStatus] = None
         if speed_learn is not None:
             self.arc = ballistics.ARC_LOW
+        # 初心者モード:弾道はドライブだけ、ローラーは BEGINNER_ROLLER_PERCENT、pitch は BEGINNER_PITCH_DEG。
+        # 速度学習版は通常モードだけ(強さ 1〜3 の速さを集めるため)
+        self.beginner = False
+        if beginner and speed_learn is not None:
+            log.warning("速度学習版は通常モードで動きます(初心者モードにはしません)。")
+        elif beginner:
+            self.beginner = True
+            self.arc = ballistics.ARC_LOW
         # 学習の計算に使う表を先に作っておく(学習のたびに作ると、その間モーターの制御が止まって発射機が頭を振る)
         made = ballistics.prepare_fit_tables([config.CATCH_HEIGHT_CM, config.MANUAL_LABEL_HEIGHT_CM])
         if made:
@@ -130,10 +145,60 @@ class AutoController:
         log.info("自動発射: %s", "オン" if self.fire_enabled else "オフ")
         self._notify("自動発射", None, "オン" if self.fire_enabled else "オフ")
 
+    @property
+    def mode(self) -> str:
+        return MODE_BEGINNER if self.beginner else MODE_NORMAL
+
+    def toggle_beginner(self) -> bool:
+        """初心者モード ⇔ 通常モード(G キー)。切り替えたら True。速度学習版では切り替えない。"""
+        if self.speed_learn is not None:
+            log.warning("速度学習版は通常モードだけです(初心者モードには切り替えられません)。")
+            return False
+        self.set_beginner(not self.beginner)
+        return True
+
+    def set_beginner(self, on: bool) -> None:
+        """モードを切り替える。切り替えただけでは、止まっているローラーを回さず、発射もしない。
+
+        ローラーが回っている(強さ 1〜3 で、停止の後でない)ときだけ、新しいモードの出力にする。出力を上げるときは
+        少しずつ上げ、上げ終わって ROLLER_SPINUP_SEC たつまで発射しない(feeder.py の回転待ち)。
+          初心者モードへ:BEGINNER_ROLLER_PERCENT
+          通常モードへ :ドライブの強さ DRIVE_SPEED(弾道はドライブのまま。自動狙いがオンなら、次の狙いから今までどおり選ぶ)
+        """
+        if on and self.speed_learn is not None:
+            log.warning("速度学習版は通常モードだけです(初心者モードには切り替えられません)。")
+            return
+        if on == self.beginner:
+            return
+        self.beginner = on
+        if on:
+            self.arc = ballistics.ARC_LOW
+        self._speed_for = None
+        status = self.launcher.status()
+        rotating = status.feeder.speed in (1, 2, 3) and not getattr(status, "locked", False)
+        label = MODE_LABELS[self.mode]
+        if not rotating:
+            log.info("%sにしました(ローラーは止まったままです)。", label)
+        elif on:
+            self.beginner_roller(f"{label}に切り替えたため")
+        else:
+            self.launcher.set_speed(config.DRIVE_SPEED)
+            log.info("%sにしました。ローラーをドライブの強さ %d(%s)にします(回転が落ち着くまで発射しません)。",
+                     label, config.DRIVE_SPEED, config.SPEED_LABELS[config.DRIVE_SPEED])
+        self._notify("モード", None, label)
+
+    def beginner_roller(self, why: str) -> None:
+        """ローラーを初心者モードの出力で回す(止まっていれば 20% から少しずつ上げる)。"""
+        self.launcher.set_speed(config.BEGINNER_FEEDER_SPEED, percent=config.BEGINNER_ROLLER_PERCENT)
+        log.info("ローラーを初心者モードの出力 %d%% にします(%s)。", config.BEGINNER_ROLLER_PERCENT, why)
+
     def toggle_arc(self) -> None:
         """弾道を 低い(ドライブ)⇔ 高い(ロブ)で切り替える。自動狙いがオンなら、すぐに狙い直す。"""
         if self.speed_learn is not None:
             log.warning("速度学習版では、弾道はドライブのままです。")
+            return
+        if self.beginner:
+            log.warning("初心者モードでは、弾道はドライブだけです(高い弾道は G キーで通常モードにしてから H キー)。")
             return
         self.arc = ballistics.ARC_HIGH if self.arc == ballistics.ARC_LOW else ballistics.ARC_LOW
         log.info("弾道: %s", ballistics.ARC_LABELS[self.arc])
@@ -145,6 +210,9 @@ class AutoController:
             return False
         if self.speed_learn is not None:
             log.warning("速度学習版では、弾道はドライブのままです。")
+            return False
+        if self.beginner:
+            log.warning("初心者モードでは、弾道はドライブだけです(メニューの高い弾道もドライブで撃ちます)。")
             return False
         self.arc = arc
         log.info("弾道: %s(練習メニュー)", ballistics.ARC_LABELS[self.arc])
@@ -194,6 +262,14 @@ class AutoController:
             return
         if self.speed_learn is not None:
             self._speed_learn_speed(status)
+            return
+        if self.beginner:
+            # 初心者モード:出力は BEGINNER_ROLLER_PERCENT だけ。止まっていれば、オンにした直後だけ回し始める
+            if self.speed_pending:
+                self.speed_pending = False
+                self._speed_for = self._aim_since
+                if status.feeder.speed not in (1, 2, 3) or getattr(status, "locked", False):
+                    self.beginner_roller("自動狙いを始めたため")
             return
         if self._speed_for == self._aim_since:
             return
@@ -294,12 +370,15 @@ class AutoController:
         if self.speed_learn is not None:
             self._update_speed_learn()
         status = self.launcher.status()
-        before = status.feeder.speed
+        before = (status.feeder.speed, getattr(status.feeder, "percent", None))
+        self._keep_beginner_output(status)
         self._auto_speed(status)
-        if self.launcher.status().feeder.speed != before:
-            status = self.launcher.status()
+        after = self.launcher.status()
+        if (after.feeder.speed, getattr(after.feeder, "percent", None)) != before:
+            status = after
         speed = status.feeder.speed
-        self._solution = self.model.solve(*self._aim_point, speed, self.arc) if self._aim_point else None
+        self._solution = (self.model.solve(*self._aim_point, speed, self.arc, beginner=self.beginner)
+                          if self._aim_point else None)
 
         sol = self._solution
         if self.aim_enabled and sol is not None and status.motors.running:
@@ -314,6 +393,20 @@ class AutoController:
         if self.fire_enabled and not reasons:
             self.fire("auto")
         return self.status(now, settled, reasons)
+
+    def _keep_beginner_output(self, status) -> None:
+        """初心者モードの間、ローラーが回っていれば出力を BEGINNER_ROLLER_PERCENT に保つ(強さ 2 などに戻さない)。
+
+        自動狙い・自動発射のオン/オフに関係なく、毎周期確かめる。止まっている・停止の後なら何もしない(勝手に回さない)。
+        """
+        if not self.beginner:
+            return
+        f = status.feeder
+        if f.speed not in (1, 2, 3) or getattr(status, "locked", False):
+            return
+        if f.speed == config.BEGINNER_FEEDER_SPEED and getattr(f, "percent", None) == config.BEGINNER_ROLLER_PERCENT:
+            return
+        self.beginner_roller("初心者モードの間は、この出力に保つため")
 
     def _auto_fire_reasons(self, now, status, sol, settled) -> List[str]:
         reasons = []
@@ -357,6 +450,7 @@ class AutoController:
             judging_ids=[p.shot.shot_id for p in self._pending],
             speed_pending=self.speed_pending,
             speed_learn=self._speed_learn_status,
+            beginner=self.beginner,
         )
 
     # ---- 発射 ------------------------------------------------------------------
@@ -374,16 +468,26 @@ class AutoController:
         self._judge_pending(self._last_fire, force=True)   # 前の発射の判定は、ここまでの立ち位置で済ませる
         m = status.motors
         speed = status.feeder.speed
+        percent = getattr(status.feeder, "percent", None)
+        if percent is None:
+            percent = config.ROLLER_POWER_PERCENT.get(speed)
+        # 初心者モードの発射は、強さ 1〜3 の段階ではない出力なので、記録の強さは 0 にする
+        # (古い版の学習でも強さ 1〜3 に混ざらないように)。実際の出力は power_percent、モードは mode に残す。
+        # 速さが未測定なので、発射の速さと予想飛距離は記録しない
+        known = not (self.beginner or custom_output(status.feeder))
+        if not known:
+            speed = 0
         yaw = m.current_yaw if m.current_yaw is not None else m.target_yaw
         pitch = m.current_pitch if m.current_pitch is not None else m.target_pitch
         shot = Shot(
             shot_id=self.shot_log.next_id(), session=self.session,
             time=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
             trigger=trigger, speed=speed, yaw_deg=yaw, pitch_deg=pitch, auto_aim=self.aim_enabled, arc=self.arc,
-            launch_speed_ms=self.model.state.speeds_ms.get(speed),
+            launch_speed_ms=self.model.state.speeds_ms.get(speed) if known else None,
             yaw_bias_deg=self.model.state.yaw_bias_deg,
-            predicted_distance_cm=self.model.predicted_distance(pitch, speed),
+            predicted_distance_cm=self.model.predicted_distance(pitch, speed) if known else None,
             video=self.video.name if frame is not None else "", video_frame=frame,
+            power_percent=percent, mode=self.mode,
         )
         sol = self._solution
         if self._aim_point is not None and sol is not None:
@@ -393,19 +497,20 @@ class AutoController:
             shot.person_yaw_deg = sol.person_yaw_deg
         self.shot_log.add(shot)
         self._notify("発射", shot.shot_id,
-                     f"{'自動' if trigger == 'auto' else '1キー'} 強さ{speed} yaw{yaw:+.1f} pitch{pitch:+.1f} "
+                     f"{'自動' if trigger == 'auto' else '1キー'} {shot_power_text(shot)} yaw{yaw:+.1f} pitch{pitch:+.1f} "
                      f"弾道{self.arc}", self._last_fire)
         if config.AUTO_LABEL_ENABLED and self._aim_point is not None:
             self._pending.append(_PendingCatch(shot, self._last_fire, self._aim_point))
         where = (f"人まで {shot.person_distance_cm / 100:.2f}m" if shot.person_distance_cm is not None
                  else "人なし")
         pred = (f"予想 {shot.predicted_distance_cm / 100:.2f}m" if shot.predicted_distance_cm is not None
-                else "予想なし")
+                else ("予想なし(この出力の速さは未測定)" if not known else "予想なし"))
         after = ("受け手が取りに行った位置で自動判定します(見送ったら Z/X/C キーか文章で入力)"
                  if shot.shot_id in [p.shot.shot_id for p in self._pending]
                  else "人がいないので自動判定はできません。結果は Z/X/C キーか文章で入力してください")
-        log.info("発射 #%d(%s)強さ %d、yaw %+.1f°、pitch %+.1f°、%s、%s。%s。",
-                 shot.shot_id, "自動" if trigger == "auto" else "1 キー", speed, yaw, pitch, where, pred, after)
+        log.info("発射 #%d(%s・%s)%s、yaw %+.1f°、pitch %+.1f°、%s、%s。%s。",
+                 shot.shot_id, "自動" if trigger == "auto" else "1 キー", MODE_LABELS[self.mode], shot_power_text(shot),
+                 yaw, pitch, where, pred, after)
         return shot
 
     # ---- 自動判定 ----------------------------------------------------------------
@@ -501,3 +606,10 @@ class AutoController:
     def _relearn(self, what: str) -> None:
         self.model.learn(self.shot_log.all())
         log.info("%s → 学習し直しました: %s", what, self.model.describe())
+
+
+def shot_power_text(shot: Shot) -> str:
+    """記録の強さの表示:「強さ2」、初心者モードなどの出力なら「出力30%」。"""
+    if shot.learn_speed() is None and shot.power_percent is not None:
+        return f"出力{shot.power_percent}%"
+    return f"強さ{shot.speed}"

@@ -222,6 +222,13 @@ CAMERA_WINDOW_NAME = "Camera"
 WINDOW_POSITION = (0, 0)
 CAMERA_WINDOW_POSITION = (970, 0)
 CAMERA_WINDOW_SIZE = (854, 480)   # 開いたときの大きさ(16:9)。マウスで変えられる
+# どの画面もマウスで大きさを変えられ、別のディスプレイへ動かせる(window_layout.py)。上の位置・大きさは最初に開くときの値で、
+# 終了するときの位置・大きさを WINDOW_LAYOUT_FILE に覚えて、次はそこに開く(--reset-windows で最初の値に戻す)
+WINDOW_LAYOUT_FILE = _Path(__file__).resolve().parent / "logs" / "window_layout.json"   # PC ごと。Git の管理外
+# Gemini Live の状態ウィンドウ(auto_main.py。gemini_window.py)。カメラ映像の下に置く。名前は英字だけ(Windows で化けない)
+GEMINI_WINDOW_NAME = "Gemini Live"
+GEMINI_WINDOW_POSITION = (970, 520)
+GEMINI_WINDOW_SIZE = (560, 460)    # 上が状態(色の帯)、下が会話のログ
 UI_REFRESH_MS = 30            # cv2.waitKey の待ち時間
 
 # ============================================================
@@ -263,6 +270,16 @@ AIM_ARC_DEFAULT = "low"
 # 低くしたい・高くしたいときは DRIVE_PITCH_DEG を変える(プラスが下向き。1° で 5m 先 約 9cm)。
 DRIVE_PITCH_DEG = 1.2
 DRIVE_SPEED = 2
+
+# ---- 初心者モード(auto_main.py の起動時の標準。G キーで 初心者モード ⇔ 通常モード) ----
+# 弾道はドライブだけ。ローラーの出力と上下の角度は、強さ 1〜3 ではなく下の専用の値を使う。
+# 自動で狙い直しても、停止→「スタート」で再開しても、この出力のまま(強さ 2 には戻さない)。
+# 出力を上げるときは、通常モードと同じく少しずつ上げる(ROLLER_RAMP_*。止まっていれば 20% → 30%)。
+# この出力の発射の速さは未測定なので、強さ 1〜3 の学習には混ぜず、飛距離の予想も出さない。
+BEGINNER_ROLLER_PERCENT = 30     # 出力 [%](仮の値。実機で、詰まらず飛ぶか・どこまで届くかを見て調整する)
+BEGINNER_PITCH_DEG = 1.2         # 上下の角度(仮の値。今のドライブと同じ。プラスが下向き。実機で調整する)
+BEGINNER_FEEDER_SPEED = 1        # 初心者モードのとき Arduino 側で覚えておく強さの番号(「回している」の印。出力は上の %)
+MODE_KEY = "g"                   # 初心者モード ⇔ 通常モード の切り替え
 
 # ---- 速度学習版(auto_main.py --speed-learn、speed_learn.py) ----
 # ドライブの角度のまま、強さごとに SPEED_LEARN_SHOTS 発ずつ撃って、強さと発射の速さの対応表を集め直す。

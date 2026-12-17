@@ -8,10 +8,17 @@
     python auto_main.py --camera-file X.mp4 カメラの代わりに動画ファイルを使う
     python auto_main.py --no-record         録画しない
     python auto_main.py --no-voice          音声を使わない(既定では StickS3 のマイクの声でも操作する。Gemini Live と会話。安全策は Whisper)
+    python auto_main.py --reset-windows     画面を、覚えた位置ではなく最初の位置・大きさで開く
     python auto_main.py --speed-learn       速度学習版:ドライブの角度のまま強さ 1〜3 を順に撃って、
                                             強さと発射の速さの対応表を集め直す(speed_learn.py)
 
-手動版(main.py)のキー操作はすべてそのまま使える。追加のキー:
+起動時は**初心者モード**(弾道はドライブだけ。ローラーの出力 BEGINNER_ROLLER_PERCENT=30%、角度 BEGINNER_PITCH_DEG。
+どちらも仮の値)。G キーで 初心者モード ⇔ 通常モード(今までの動き)。--speed-learn のときは通常モードだけ。
+初心者モードの間は:2/3/4 キー = 初心者モードの出力で回す(強さは変えない)、H キー = 使えない(ドライブだけ)、
+練習メニュー = ドライブだけ(高い弾道のセットもドライブで撃つ)。切り替えただけでは、止まっているローラーは回さず、発射もしない。
+
+手動版(main.py)のキー操作はすべてそのまま使える(初心者モードの 2/3/4 キーは上のとおり)。追加のキー:
+    G        初心者モード ⇔ 通常モード
     M        自動狙い オン/オフ(人に向けて yaw・pitch を合わせる)
     F        自動発射 オン/オフ(自動狙いがオンのときだけ。人が止まっていて狙いが合ったら撃つ)
 自動狙いがオンの間は、強さ(ローラー)も、狙う立ち位置が変わるたびに学習した速さから自動で選ぶ(aiming.choose_speed)。
@@ -57,10 +64,12 @@ import numpy as np
 
 import config
 import main as manual
-from auto_controller import AutoController, AutoStatus
+from auto_controller import AutoController, AutoStatus, custom_output, shot_power_text
 from ballistics import ARC_LABELS
 from camera import CameraError
 from feedback import HELP_TEXT
+from gemini_window import GeminiLiveWindow, live_view
+from window_layout import WindowLayout
 from imu_sync import ImuSync
 from practice_log import SOURCE_AUTO, SOURCE_HUMAN, PracticeLog
 from rally_result import HIT, NO_SWING, RESULT_LABELS, SWING_MISS, UNKNOWN, RallyJudge
@@ -71,7 +80,7 @@ from practice_plan import MenuPlanner
 from summary import summarize
 from swing import SwingMonitor
 from session_video import SessionVideo
-from shots import ShotLog
+from shots import MODE_LABELS, ShotLog
 from speed_learn import SpeedLearnPlan
 from voice_control import VoiceControl
 
@@ -169,6 +178,8 @@ class AutoScreen(manual.Screen):
             ("音声:Gemini には「どうぞ」→ 話す →「どうぞ」  「ストップ」= 停止(合図なしでいつでも。スペースと同じ)",
              GRAY)]
         return voice + [
+            (f"G:初心者⇔通常モード(初心者:ドライブだけ・出力{config.BEGINNER_ROLLER_PERCENT}%・2/3/4 はこの出力・H なし)",
+             GRAY),
             ("M:自動狙い オン/オフ  F:自動発射 オン/オフ  H:弾道 低い/高い  (W/A/S/D で自動狙いは切れる)", GRAY),
             ("結果: 受け手が取りに行けば自動判定  Z:足りない X:ちょうど C:超えた(見送ったとき)", GRAY),
             ("1:発射  2/3/4:強さ 弱/中/強  5:ローラー停止  W/S:pitch -/+  A/D:yaw -/+", GRAY),
@@ -179,10 +190,19 @@ class AutoScreen(manual.Screen):
 
     def _build_lines(self, s, mock):
         lines = super()._build_lines(s, mock)
+        if custom_output(s.feeder):     # 初心者モードの出力は、強さ 1〜3 の表示(弱 20% など)にしない
+            text = f"ローラーの出力: {s.feeder.percent}%(初心者モードの出力。強さ 1〜3 ではない)"
+            lines = [(text, GREEN) if t.startswith("ローラーの強さ:") else (t, c) for t, c in lines]
         a = self.auto
         if a is None:
             return lines
         lines.append(("", WHITE))
+        if a.beginner:
+            lines.append((f"モード: 初心者(ドライブ・出力 {config.BEGINNER_ROLLER_PERCENT}%・"
+                          f"{config.BEGINNER_PITCH_DEG:+.1f}°。飛距離は未測定)  G で通常モード", GREEN))
+        else:
+            lines.append(("モード: 通常モード" + ("(速度学習版)" if a.speed_learn is not None
+                                                  else "  G で初心者モード"), WHITE))
         lines.append((f"自動狙い: {'オン' if a.aim_enabled else 'オフ'}   自動発射: {'オン' if a.fire_enabled else 'オフ'}"
                       f"   弾道: {ARC_LABELS[a.arc]}", GREEN if a.aim_enabled else WHITE))
         if a.speed_pending:
@@ -221,7 +241,7 @@ class AutoScreen(manual.Screen):
                 result = shot.result_text()
                 color = WHITE if shot.label_source() is not None else YELLOW
                 result = result or "(結果がありません。Z/X/C キーか文章で入力)"
-            lines.append((f"  #{shot.shot_id} 強さ{shot.speed} pitch {shot.pitch_deg:+.1f}° → {result}", color))
+            lines.append((f"  #{shot.shot_id} {shot_power_text(shot)} pitch {shot.pitch_deg:+.1f}° → {result}", color))
         return lines
 
 
@@ -654,8 +674,8 @@ def draw_auto_overlay(frame, a: AutoStatus):
     if frame is None or a is None:
         return frame
     frame = frame.copy()
-    text = (f"AUTO AIM {'ON' if a.aim_enabled else 'OFF'}  AUTO FIRE {'ON' if a.fire_enabled else 'OFF'}"
-            f"  ARC {a.arc.upper()}")
+    text = (f"{'BEGINNER' if a.beginner else 'NORMAL'}  AUTO AIM {'ON' if a.aim_enabled else 'OFF'}"
+            f"  AUTO FIRE {'ON' if a.fire_enabled else 'OFF'}  ARC {a.arc.upper()}")
     if a.video_name:
         text += "  REC"
     cv2.putText(frame, text, (10, frame.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
@@ -677,6 +697,13 @@ def handle_auto_key(controller: AutoController, launcher, key: int):
     if key < 0 or key == 255:
         return None
     ch = chr(key & 0xFF).lower()
+    if ch == config.MODE_KEY:
+        controller.toggle_beginner()
+        return None
+    if ch in ("2", "3", "4") and getattr(controller, "beginner", False) is True:
+        # 初心者モード:強さは変えず、初心者モードの出力で回す(停止の後なら、これで発射できる状態に戻る)
+        controller.beginner_roller(f"{ch} キー。初心者モードなので強さは変えません(変えるには G で通常モード)")
+        return None
     if ch == "m":
         controller.toggle_aim()
         return None
@@ -701,6 +728,37 @@ def handle_auto_key(controller: AutoController, launcher, key: int):
     return manual.handle_key(launcher, key)
 
 
+def menu_arcs_for(controller):
+    """練習メニューで使える弾道:初心者モード・速度学習版はドライブだけ。"""
+    return menu_arcs_allowed(controller.speed_learn is not None or controller.beginner)
+
+
+def start_in_beginner(args) -> bool:
+    """起動時のモード:初心者モード。--speed-learn のときだけ通常モード。"""
+    return not args.speed_learn
+
+
+def gemini_unused_reason(args, voice) -> str:
+    """Gemini Live を使っていない理由(灰色で出す)。使っている・キーが無い(赤)ときは空。"""
+    if not args.voice:
+        return "音声を使っていません(--no-voice)"
+    if voice is None:
+        return "音声を始められませんでした(部品・受信ポート。ターミナルのログを見る)"
+    if args.no_gemini_live:
+        return "使わない設定です(--no-gemini-live。声は外に送っていません)"
+    return ""
+
+
+def gemini_window_view(args, voice):
+    """Gemini Live の状態ウィンドウに出す内容。"""
+    unused = gemini_unused_reason(args, voice)
+    if unused:
+        return live_view(None, unused)
+    if not voice.uses_gemini:
+        return live_view(None, no_key=True)     # キーがないので Gemini Live を作らなかった(start_voice)
+    return live_view(voice.status())
+
+
 # ============================================================
 # 起動
 # ============================================================
@@ -717,6 +775,8 @@ def parse_args(argv=None):
     parser.add_argument("--camera-file", type=Path, default=None, metavar="VIDEO",
                         help="カメラの代わりに動画ファイルを使う")
     parser.add_argument("--no-record", action="store_true", help="録画しない")
+    parser.add_argument("--reset-windows", action="store_true",
+                        help="画面を、覚えた位置・大きさではなく最初の位置・大きさで開く(別のディスプレイを外したときなど)")
     parser.add_argument("--motor-trace", action="store_true",
                         help="モーターの制御の記録(角度・目標・速さ・電流)を logs/motor_trace_<日時>.csv に残す")
     parser.add_argument("--voice", action=argparse.BooleanOptionalAction, default=True,
@@ -772,7 +832,9 @@ def main(argv=None) -> int:
     video = None if args.no_record else SessionVideo(args.shots_dir, session)
     launcher = manual.build_launcher(args)
     plan = SpeedLearnPlan(args.speed_learn) if args.speed_learn else None
-    controller = AutoController(launcher, shot_log, video=video, speed_learn=plan)
+    controller = AutoController(launcher, shot_log, video=video, speed_learn=plan, beginner=start_in_beginner(args))
+    log.info("%sで起動しました。G キーで切り替えます%s。", MODE_LABELS[controller.mode],
+             "(速度学習版は通常モードだけ)" if plan is not None else "")
     if plan is not None:
         log.info("速度学習版です。M(自動狙い)と F(自動発射)か、声の「スタート」で始めます。"
                  "受け手は、画面の「目安」の距離あたりに立って、飛んできたシャトルを取ってください。")
@@ -790,6 +852,7 @@ def main(argv=None) -> int:
 
     camera_worker = None
     camera_note = None
+    layout = WindowLayout("auto_main", use_saved=not args.reset_windows)
     exit_code = 0
     try:
         try:
@@ -802,7 +865,7 @@ def main(argv=None) -> int:
         launcher.start()
         if camera_worker is not None:
             camera_worker.start()
-            manual.open_camera_window()
+            manual.open_camera_window(layout)
             camera_worker.form_hand = args.hand
             camera_worker.form_enabled = not args.no_form
             if not args.no_form:
@@ -826,14 +889,14 @@ def main(argv=None) -> int:
         if not args.no_menu:
             planner = MenuPlanner(voice if voice is not None and voice.uses_gemini else None,
                                   make_summary_fn(controller, lambda: rally, swing_dps, lambda: form),
-                                  menu_arcs_allowed(controller.speed_learn is not None),
+                                  menu_arcs_for(controller),
                                   record=(lambda k, t: plog.event(k, None, t)) if plog is not None else None)
         console.start()
         print(HELP_TEXT, flush=True)
         screen = AutoScreen()
-        cv2.namedWindow(config.WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
-        cv2.moveWindow(config.WINDOW_NAME, *config.WINDOW_POSITION)
+        layout.open(config.WINDOW_NAME, config.WINDOW_POSITION, (AutoScreen.WIDTH, AutoScreen.BAR + AutoScreen.HEIGHT))
         cv2.setMouseCallback(config.WINDOW_NAME, screen.on_mouse)
+        gemini_window = GeminiLiveWindow(layout=layout)
         while True:
             camera_status = camera_worker.status() if camera_worker is not None else camera_note
             person = camera_status.person if camera_worker is not None else None
@@ -903,6 +966,7 @@ def main(argv=None) -> int:
                 screen.voice_lines.append(form_screen_line(form, rally))
             if planner is not None:
                 try:
+                    planner.allowed_arcs = menu_arcs_for(controller)    # モードを切り替えたら、提案もそれに合わせる
                     step_menu(planner, controller, time.monotonic(), plog)
                     screen.menu_lines = [(t, WHITE) for t in planner.screen_lines(time.monotonic())]
                 except Exception as e:      # メニューの不具合:安全側に倒して自動発射を切り、メニューだけをやめる
@@ -941,7 +1005,13 @@ def main(argv=None) -> int:
                 frame = camera_worker.latest_frame()
                 cv2.imshow(config.CAMERA_WINDOW_NAME,
                            draw_auto_overlay(frame, screen.auto) if frame is not None else manual.WAITING_FRAME)
+            try:
+                gemini_window.update(gemini_window_view(args, voice))
+            except Exception as e:      # 状態ウィンドウの不具合で、発射機の操作を止めない(update の中でも止める)
+                log.error("Gemini Live の状態ウィンドウでエラー: %s", e)
+                gemini_window.enabled = False
             key = cv2.waitKey(config.UI_REFRESH_MS)
+            layout.track()
             if coach is not None and voice is not None:
                 try:
                     step_coach(coach, voice, controller, launcher.status(), time.monotonic(), plog)
@@ -1005,6 +1075,7 @@ def main(argv=None) -> int:
                 log.info("練習の記録: IMU %d 個、出来事 %d 件(%s)", plog.imu_count, plog.event_count, plog.dir)
             except Exception as e:
                 log.error("練習の記録の終了処理でエラー: %s", e)
+        layout.save()
         cv2.destroyAllWindows()
         n = len(shot_log.session_shots())
         if n:

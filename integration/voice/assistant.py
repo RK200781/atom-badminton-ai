@@ -30,9 +30,10 @@ Gemini 自身の声とみなして無視する。閉じる「どうぞ」が PTT
             assistant.report(item.command, action)                   # Gemini の指示なら結果を返す
 """
 
+import collections
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import settings
 from .commands import START, STOP, CommandResult, count_ptt_keywords, strip_ptt_keywords
@@ -69,6 +70,13 @@ class VoiceItem:
     menu_call: object = None    # 段階6:Gemini の propose_menu(ToolCall)。検査して answer_tool で返す
 
 
+# 状態ウィンドウに出す会話のログ
+RECENT_LOG_MAX = 40
+LOG_HEARD, LOG_REPLY = "あなた", "Gemini"     # 会話は「聞き取った文」と「返事」の 2 行に分けて残す
+# 選手に見せても分からない記録(Gemini への内部の知らせ・数字の材料・秒数の計測)は出さない
+RECENT_LOG_HIDDEN = ("知らせ", "材料", "返事まで", "声かけまで")
+
+
 @dataclass
 class AssistantStatus:
     mode: str                   # ONLINE / FALLBACK
@@ -88,6 +96,8 @@ class AssistantStatus:
     ptt: bool = False           # トランシーバー式
     ptt_open: bool = False      # 「どうぞ」で話しかけている途中
     ptt_left_sec: float = None  # 話しかけ中なら、自動で閉じるまでの秒数
+    ptt_heard: str = ""         # 話しかけ中に PC(Whisper)が聞き取った文(選手が、声が届いているか確かめる用)
+    recent_log: list = field(default_factory=list)   # 最近の会話のログ [(時刻 time.time(), 種類, 文)]。古い順
 
     @property
     def sending_label(self) -> str:
@@ -148,6 +158,8 @@ class VoiceAssistant:
         self._heard = ""            # 今の会話の、聞き取った文(少しずつ届くのをつなげる)
         self._reply = ""
         self.last_heard = self.last_reply = self.last_note = ""
+        # 状態ウィンドウ(gemini_window.py)に出す、最近の会話のログ。選手が、声が届いているか見る用
+        self.recent_log = collections.deque(maxlen=RECENT_LOG_MAX)
 
     @property
     def uses_gemini(self) -> bool:
@@ -270,7 +282,9 @@ class VoiceAssistant:
             noise_interruptions=self.noise_interruptions, ptt=self.ptt and self.uses_gemini,
             ptt_open=self._ptt_open_t is not None,
             ptt_left_sec=None if self._ptt_open_t is None
-            else max(0.0, settings.PTT_MAX_OPEN_SEC - (self._clock() - self._ptt_open_t)))
+            else max(0.0, settings.PTT_MAX_OPEN_SEC - (self._clock() - self._ptt_open_t)),
+            ptt_heard=strip_ptt_keywords(" ".join(self._ptt_texts)) if self._ptt_open_t is not None else "",
+            recent_log=list(self.recent_log))
 
     # ---- 内部 ----
 
@@ -471,9 +485,16 @@ class VoiceAssistant:
         if reply:
             self.last_reply = reply + suffix
         if heard or reply:
-            self._log("会話", f"聞き取り「{heard}」/ 返事「{reply}{suffix}」")
+            self._log("会話", f"聞き取り「{heard}」/ 返事「{reply}{suffix}」", recent=False)
+            now = time.time()
+            if heard:
+                self.recent_log.append((now, LOG_HEARD, heard))
+            if reply:
+                self.recent_log.append((now, LOG_REPLY, reply + suffix))
         self._heard = self._reply = ""
 
-    def _log(self, kind: str, text: str, latency=None) -> None:
+    def _log(self, kind: str, text: str, latency=None, recent: bool = True) -> None:
+        if recent and kind not in RECENT_LOG_HIDDEN:
+            self.recent_log.append((time.time(), kind, text))
         if self.event_log is not None:
             self.event_log.write(kind, text, latency=latency, mode=MODE_LABELS[self.mode])

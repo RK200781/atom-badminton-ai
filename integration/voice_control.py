@@ -5,6 +5,7 @@
                  いつでも受け付ける(安全側)。
     「スタート」:自動狙い・自動発射をオン(M と F を押したのと同じ)。強さは、止める前の強さに戻す。
                  まだ一度も強さを設定していなければ、人を見つけたときに立ち位置から自動で決める(届く一番弱い強さ)。
+                 初心者モードなら、止める前の強さではなく、初心者モードの出力(BEGINNER_ROLLER_PERCENT)で始める。
                  モーターの制御が止まっていれば(角度が届かなくなったときなど)、R キーと同じく再開してから始める。
                  次のときは受け付けない(理由をログと画面に出す):
                    ・カメラが使えない(自動で狙えない)
@@ -52,6 +53,9 @@ class VoiceControl:
     def observe(self, status) -> None:
         """毎周期呼ぶ。強さを覚えておく(スペース・5 キー・音声のどれで止めても、止める前の強さに戻せるように)。"""
         speed = status.feeder.speed
+        percent = getattr(status.feeder, "percent", None)
+        if percent is not None and speed in (1, 2, 3) and percent != config.ROLLER_POWER_PERCENT[speed]:
+            return      # 初心者モードの出力は強さ 1〜3 ではないので覚えない(通常モードのスタートで戻さない)
         if speed in (1, 2, 3) and not status.locked:
             self.last_speed = speed
 
@@ -91,7 +95,12 @@ class VoiceControl:
             self.launcher.restart_motors()
             restarted = "モーターの制御を再開し、"
         speed = self.last_speed
-        if speed is None:
+        if getattr(self.controller, "beginner", False) is True:
+            if status.locked or status.feeder.speed not in (1, 2, 3):
+                self.controller.beginner_roller("音声で「スタート」と言ったため")
+            self.controller.enable_auto("音声で「スタート」と言ったため")
+            detail = f"初心者モード(出力 {config.BEGINNER_ROLLER_PERCENT}%)で自動狙い・自動発射をオンにしました"
+        elif speed is None:
             self.controller.enable_auto("音声で「スタート」と言ったため", pick_speed=True)
             detail = "自動狙い・自動発射をオンにしました(強さは人を見つけたら自動で決めます)"
         else:

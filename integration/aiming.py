@@ -41,8 +41,11 @@ def fit_speed_for(shots: List[Shot], speed: int) -> Optional[Tuple[float, int]]:
     """強さ speed の発射の速さを、結果のある新しい LEARN_RECENT 件から求める → (速さ [m/s], 使った件数)。
 
     使える結果が無ければ None。AimModel.learn と、学習の効果の確認(learning_report.py)で使う。
+    初心者モードの発射(出力が強さ 1〜3 の値でない)は使わない(Shot.learn_speed)。
     """
-    labeled = [s for s in shots if s.speed == speed and s.label_source() is not None][-LEARN_RECENT:]
+    if speed not in config.INITIAL_LAUNCH_SPEED_MS:
+        return None
+    labeled = [s for s in shots if s.learn_speed() == speed and s.label_source() is not None][-LEARN_RECENT:]
     numeric, ordinal = [], []
     for s in labeled:
         source = s.label_source()
@@ -138,8 +141,13 @@ class AimModel:
 
     # ---- 狙い ------------------------------------------------------------------
 
-    def solve(self, X_cm: float, Z_cm: float, speed: int, arc: str = ballistics.ARC_LOW) -> AimSolution:
-        """arc: 弾道("low" 低い / "high" 高い)。"""
+    def solve(self, X_cm: float, Z_cm: float, speed: int, arc: str = ballistics.ARC_LOW,
+              beginner: bool = False) -> AimSolution:
+        """arc: 弾道("low" 低い / "high" 高い)。
+
+        beginner=True(初心者モード):ドライブで、pitch は BEGINNER_PITCH_DEG に固定。出力は強さ 1〜3 の値ではなく
+        発射の速さが未測定なので、速さと予想飛距離は出さない(None)。強さ 0(止まっている)なら pitch も決めない。
+        """
         person_yaw, person_dist = person_from_muzzle(X_cm, Z_cm)
         warnings = []
         yaw = person_yaw + self.state.yaw_bias_deg
@@ -151,6 +159,8 @@ class AimModel:
         if v0 is None:
             return AimSolution(yaw, None, person_yaw, person_dist, target, None, None,
                                warnings + ["強さが 0 なので pitch は決められません(yaw だけ合わせます)"])
+        if beginner:
+            return AimSolution(yaw, config.BEGINNER_PITCH_DEG, person_yaw, person_dist, target, None, None, warnings)
         if arc == ballistics.ARC_LOW:
             return self._solve_drive(yaw, person_yaw, person_dist, target, speed, v0, warnings)
         elevation, result = ballistics.elevation_for_distance(target, v0, arc)

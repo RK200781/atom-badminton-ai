@@ -33,7 +33,7 @@ class Shot:
     session: str                 # セッション(起動)ごとの日時
     time: str                    # 発射した時刻
     trigger: str                 # "key"(1 キー)/ "auto"(自動発射)
-    speed: int                   # 強さ 1〜3
+    speed: int                   # 強さ 1〜3。初心者モードの発射は 0(強さの段階ではない出力。実際の出力は power_percent)
     yaw_deg: float               # 発射したときの yaw(現在角。分からなければ目標角)
     pitch_deg: float             # 発射したときの pitch(同上。マイナスが上)
     auto_aim: bool               # 自動で狙っていたか
@@ -60,6 +60,21 @@ class Shot:
     auto_catch_Z_cm: Optional[float] = None
     auto_move_cm: Optional[float] = None      # 撃った時の立ち位置からの移動量
     auto_note: str = ""                       # 判定できなかった理由など
+    # ---- モード(2026-12-17 から。前の記録では空 = 通常モード・強さの決まった出力) ----
+    power_percent: Optional[int] = None       # 発射したときのローラーの出力 [%]
+    mode: str = ""                            # "beginner"(初心者モード)/ "normal"(通常モード)
+
+    def learn_speed(self) -> Optional[int]:
+        """強さ 1〜3 の学習(発射の速さ)に使うときの強さ。使わない発射は None。
+
+        初心者モードの発射(出力 BEGINNER_ROLLER_PERCENT。速さは未測定)と、記録した出力が強さの決まった出力と
+        違う発射は、強さ 1〜3 の学習に混ぜない。前の記録(power_percent・mode が空)は今までどおり使う。
+        """
+        if self.speed not in (1, 2, 3) or self.mode == MODE_BEGINNER:
+            return None
+        if self.power_percent is not None and self.power_percent != config.ROLLER_POWER_PERCENT[self.speed]:
+            return None
+        return self.speed
 
     @property
     def elevation_deg(self) -> float:
@@ -128,6 +143,9 @@ class Shot:
             return None
         return reference + math.degrees(math.atan2(self.lateral_cm, distance))
 
+
+MODE_BEGINNER, MODE_NORMAL = "beginner", "normal"
+MODE_LABELS = {MODE_BEGINNER: "初心者モード", MODE_NORMAL: "通常モード"}
 
 QUICK_LABELS = ("short", "ok", "long")
 QUICK_LABEL_TEXT = {"short": "足りない", "ok": "ちょうど", "long": "超えた"}

@@ -4,7 +4,7 @@
 
     aim(yaw, pitch)   目標角を指定する(原点からの角度 [deg])
     nudge(dyaw, dpitch) 今の目標角から少し動かす
-    set_speed(段階)    ローラーの強さ 0〜3
+    set_speed(段階)    ローラーの強さ 0〜3(percent を渡すと、その出力 [%] で回す。初心者モード)
     fire()            条件がそろっていれば発射する
     stop()            ローラー停止+その場で保持+強さを設定し直すまで発射不可
     restart_motors()  通信エラーで止まったモーターの保持ループを再開する
@@ -52,9 +52,13 @@ class Launcher:
     def nudge(self, d_yaw_deg: float, d_pitch_deg: float) -> None:
         self.motors.nudge(d_yaw_deg, d_pitch_deg)
 
-    def set_speed(self, speed: int) -> None:
+    def set_speed(self, speed: int, percent: Optional[int] = None) -> None:
+        """percent:強さの決まった出力の代わりに使う出力 [%](初心者モード)。None なら今までどおり。"""
         try:
-            self.feeder.set_speed(speed)
+            if percent is None:
+                self.feeder.set_speed(speed)
+            else:
+                self.feeder.set_speed(speed, percent=percent)
         except Exception as e:
             log.error("強さを設定できませんでした: %s", e)
             return

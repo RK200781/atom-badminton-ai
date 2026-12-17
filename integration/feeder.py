@@ -65,6 +65,7 @@ class FeederSnapshot:
     roller_ready_at: float           # この時刻を過ぎればローラーが回っているとみなす
     last_fire_at: Optional[float]    # 最後に発射の指令を送った時刻
     fire_result: Optional[str]       # 最後の発射の確認結果
+    percent: Optional[int] = None    # ローラーの出力の行き先 [%](強さ 1〜3 なら その値。初心者モードなら専用の値)
 
 
 def fire_block_reasons(snap: FeederSnapshot, now: float, hold_running: bool) -> List[str]:
@@ -123,6 +124,7 @@ class Feeder:
         self._error: Optional[str] = None
 
         self._speed = 0
+        self._target_percent = 0       # ローラーの出力の行き先 [%](強さの値か、set_speed の percent)
         self._detected: Optional[bool] = None
         self._detected_at: Optional[float] = None
         self._last_present_at = clock()
@@ -162,6 +164,7 @@ class Feeder:
             self._write("0,0")
             with self._lock:
                 self._speed = 0
+                self._target_percent = 0
                 self._sent_percent = 0
             log.info("Arduino にローラー停止(0,0)を送りました。")
         except Exception as e:
@@ -184,16 +187,26 @@ class Feeder:
 
     # ---- 指令 --------------------------------------------------------------
 
-    def set_speed(self, speed: int) -> None:
-        """ローラーの強さを 0〜3 で指定する。強くするときは、出力を少しずつ上げる(途中は受信のたびに進める)。"""
+    def set_speed(self, speed: int, percent: Optional[int] = None) -> None:
+        """ローラーの強さを 0〜3 で指定する。強くするときは、出力を少しずつ上げる(途中は受信のたびに進める)。
+
+        percent を渡すと、強さ speed(1〜3。「回している」の印)の決まった出力の代わりに、出力 percent [%] で回す
+        (初心者モード。auto_controller.py)。渡さなければ今までどおり(送る指令も同じ)。
+        """
         if isinstance(speed, bool) or speed not in VALID_SPEEDS:
             raise ValueError(f"強さは 0〜3 で指定してください: {speed!r}")
-        target = config.ROLLER_POWER_PERCENT[speed]
+        if percent is not None:
+            if speed == 0:
+                raise ValueError("止めるとき(強さ 0)は出力を指定できません")
+            if isinstance(percent, bool) or not isinstance(percent, int) or not 4 <= percent <= 100:
+                raise ValueError(f"ローラーの出力は 4〜100% の整数で指定してください: {percent!r}")
+        target = config.ROLLER_POWER_PERCENT[speed] if percent is None else percent
         now = self._clock()
         with self._lock:
             sent = self._sent_percent
-            changed = speed != self._speed
+            changed = speed != self._speed or target != self._target_percent
             self._speed = speed
+            self._target_percent = target
             self._ramp_wait_shuttle = False
             if target <= sent:
                 self._ramp_target = None
@@ -201,12 +214,15 @@ class Feeder:
                 self._ramp_target = target
                 self._ramp_next_at = now + config.ROLLER_RAMP_STEP_SEC   # 受信スレッドが先に進めないように
         if target <= sent:
-            self._write(f"0,{speed}")
+            if percent is None:
+                self._write(f"0,{speed}")
+            else:
+                self._send_percent(target)
             with self._lock:
                 self._sent_percent = target
                 if changed:
                     self._roller_ready_at = now + config.ROLLER_SPINUP_SEC
-            log.info("ローラーの強さを %d(%s)にしました。", speed, config.SPEED_LABELS[speed])
+            log.info("ローラーの強さを %d(%s)にしました。", speed, self._label(speed, percent))
             return
         first = self._ramp_step(sent, target)
         self._send_percent(first)
@@ -216,7 +232,11 @@ class Feeder:
                 self._ramp_target = None
             self._roller_ready_at = now + steps * config.ROLLER_RAMP_STEP_SEC + config.ROLLER_SPINUP_SEC
         log.info("ローラーの強さを %d(%s)にします(出力を %d%% から少しずつ上げます。約 %.1f 秒)。",
-                 speed, config.SPEED_LABELS[speed], first, steps * config.ROLLER_RAMP_STEP_SEC)
+                 speed, self._label(speed, percent), first, steps * config.ROLLER_RAMP_STEP_SEC)
+
+    @staticmethod
+    def _label(speed: int, percent: Optional[int]) -> str:
+        return config.SPEED_LABELS[speed] if percent is None else f"出力 {percent}%"
 
     # ---- ローラーの出力を少しずつ上げる -------------------------------------------
 
@@ -314,6 +334,7 @@ class Feeder:
                 roller_ready_at=self._roller_ready_at,
                 last_fire_at=self._last_fire_at,
                 fire_result=self._fire_result,
+                percent=self._target_percent,
             )
 
     def shuttle_detected(self) -> Optional[bool]:
@@ -355,7 +376,7 @@ class Feeder:
                 was_absent_long = now - self._last_present_at > config.ARDUINO_NO_SHUTTLE_TIMEOUT_SEC
                 restart = self._detected is not True and (was_absent_long or self._ramp_wait_shuttle)
                 if restart and self._speed in (1, 2, 3):
-                    target = config.ROLLER_POWER_PERCENT[self._speed]
+                    target = self._target_percent
                     steps = 0
                     if self._ramp_wait_shuttle:   # 最初の出力で回り始めたので、ここから少しずつ上げる
                         self._ramp_wait_shuttle = False

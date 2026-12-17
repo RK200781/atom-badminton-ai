@@ -120,9 +120,10 @@ def evaluate(shots: Sequence[Shot]) -> List[ShotEval]:
         prior = shots[:i]
         speeds, counts = fill_unlearned_speeds(fitted)
         yaw_bias, _ = learn_yaw_bias(prior)
-        v0 = config.INITIAL_LAUNCH_SPEED_MS.get(shot.speed)
+        speed = shot.learn_speed()     # 初心者モードの発射(強さ 1〜3 の出力でない)は比べない
+        v0 = config.INITIAL_LAUNCH_SPEED_MS.get(speed) if speed is not None else None
         if v0 is not None:
-            ev = ShotEval(shot, i + 1, source, counts.get(shot.speed, 0), v0, speeds[shot.speed], yaw_bias)
+            ev = ShotEval(shot, i + 1, source, counts.get(speed, 0), v0, speeds[speed], yaw_bias)
             el = shot.elevation_deg
             actual, height = _actual(shot, source)
             if source == "key":
@@ -147,9 +148,9 @@ def evaluate(shots: Sequence[Shot]) -> List[ShotEval]:
                     ev.lateral_initial_cm = _lateral_cm(shot.yaw_deg, direction, distance)
                     ev.lateral_learned_cm = _lateral_cm(shot.yaw_deg - yaw_bias, direction, distance)
             results.append(ev)
-        refit = fit_speed_for(shots[:i + 1], shot.speed)
+        refit = fit_speed_for(shots[:i + 1], speed) if speed is not None else None
         if refit is not None:
-            fitted[shot.speed] = refit
+            fitted[speed] = refit
     return results
 
 
