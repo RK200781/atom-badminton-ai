@@ -506,10 +506,12 @@ class UdpDeviceSwitchTest(unittest.TestCase):
     def send_imu(self, device, seq, now):
         self.r._handle_text(encode_imu_line(device, seq, seq * 10_000, 0, 0, 1, 0, 0, 0), ("192.168.0.2", 1), now)
 
-    def test_default_accepts_both(self):
+    def test_default_accepts_racket1_to_10(self):
         from voice import settings
         from voice.udp_receiver import parse_device_ids
-        self.assertEqual(parse_device_ids(settings.DEVICE_IDS), ("RACKET2", "RACKET1"))
+        ids = parse_device_ids(settings.DEVICE_IDS)
+        self.assertEqual(ids, tuple(f"RACKET{i}" for i in range(1, 11)))
+        self.assertTrue(all(len(d) <= 8 for d in ids))      # 装置ID は 8 バイトまで(RACKET10 でちょうど 8)
         self.assertEqual(parse_device_ids(" A , B,A,"), ("A", "B"))
         self.assertEqual(parse_device_ids(["X"]), ("X",))
         with self.assertRaises(ValueError):
@@ -714,7 +716,7 @@ class UdpScreenTest(unittest.TestCase):
                                      done=0)
         args = voice_test.parse_args([])
         self.assertEqual((args.protocol, args.audio_port, args.imu_port, args.device_id),
-                         ("udp", 5004, 5001, "RACKET2,RACKET1"))
+                         ("udp", 5004, 5001, "RACKET1,RACKET2,RACKET3,RACKET4,RACKET5,RACKET6,RACKET7,RACKET8,RACKET9,RACKET10"))
         imu = parse_text_line("RACKET2,1,2,0.0,0.6,0.8,3,4,0")
         imu.pc_time = time.monotonic()
         rs = UdpReceiverStatus(receiving=True, peer="192.168.11.8", device_id="RACKET2,RACKET1",

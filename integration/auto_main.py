@@ -30,7 +30,7 @@
     N        画面に出ているメニューを選ぶ(始めるのは F キー・M キー・「スタート」。球数に達したら自動発射はオフ)
     B        メニューをやめる
     E        練習のまとめ:集計の数字から、2 文以内のアドバイス(Gemini Live。使えなければ決まった形の一言)
-    T        ラケット(StickS3)を RACKET1 ⇔ RACKET2 に切り替える(画面の上の「ラケット切り替え」ボタンを押しても同じ。
+    T        ラケット(StickS3)を RACKET1 → RACKET2 → … → RACKET10 → RACKET1 の順に切り替える(画面の上の「ラケット切り替え」ボタンを押しても同じ。
              押すまでは、先に届いた方を使う。押した後は、選んだ方だけを使う)
     J/K/L    直前の発射を打ち返せたか:打ち返した / 空振り / 振らなかった(自動の判定より優先。段階3)
 W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。スペース(停止)で自動狙い・自動発射とも切れる。
@@ -185,7 +185,7 @@ class AutoScreen(manual.Screen):
             ("1:発射  2/3/4:強さ 弱/中/強  5:ローラー停止  W/S:pitch -/+  A/D:yaw -/+", GRAY),
             ("スペース:停止  R:モーター再開  Q:終了   結果はターミナルに入力(help で例)", GRAY),
             ("J/K/L:打ち返した/空振り/振らなかった  P:メニューを頼む N:選ぶ B:やめる  E:練習のまとめ", GRAY),
-            ("T:ラケット切り替え(RACKET1 ⇔ RACKET2。上のボタンでも)", GRAY),
+            ("T:ラケット切り替え(RACKET1〜10 を順に。上のボタンでも)", GRAY),
         ]
 
     def _build_lines(self, s, mock):
@@ -785,7 +785,7 @@ def parse_args(argv=None):
     parser.add_argument("--voice-model", default=None, help="--voice の Whisper のモデル(既定 large-v3-turbo)")
     parser.add_argument("--voice-device", default="auto", choices=["auto", "cuda", "cpu"],
                         help="--voice の Whisper を動かす装置(既定 auto)")
-    parser.add_argument("--voice-device-id", default="RACKET2,RACKET1",
+    parser.add_argument("--voice-device-id", default="RACKET1,RACKET2,RACKET3,RACKET4,RACKET5,RACKET6,RACKET7,RACKET8,RACKET9,RACKET10",
                         help="--voice で受け付ける StickS3 の装置ID(カンマ区切り。使うのは届いている 1 本ずつ)")
     parser.add_argument("--voice-audio-port", type=int, default=5004, help="--voice の音声の UDP ポート")
     parser.add_argument("--voice-imu-port", type=int, default=5001, help="--voice の IMU・ボタンの UDP ポート")

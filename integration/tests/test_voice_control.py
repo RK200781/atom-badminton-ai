@@ -301,7 +301,7 @@ class AutoMainVoiceTest(unittest.TestCase):
         self.assertFalse(auto_main.parse_args(["--no-voice"]).voice)
         args = auto_main.parse_args(["--voice", "--voice-model", "small", "--voice-device", "cpu"])
         self.assertEqual((args.voice, args.voice_model, args.voice_device, args.voice_device_id),
-                         (True, "small", "cpu", "RACKET2,RACKET1"))
+                         (True, "small", "cpu", "RACKET1,RACKET2,RACKET3,RACKET4,RACKET5,RACKET6,RACKET7,RACKET8,RACKET9,RACKET10"))
 
     def test_screen_lines(self):
         import datetime
