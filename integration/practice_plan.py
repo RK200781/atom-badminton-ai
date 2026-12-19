@@ -2,14 +2,18 @@
 """練習メニューを会話で作る・練習後のアドバイス(段階6)。auto_main から使う。時刻は引数で渡す。
 
 流れ:
+    ふだんは声で操作する(P/N/B キーは、Gemini が使えないときなどの予備):
+    選手が声で頼む → Gemini が get_practice_summary(purpose=menu)で集計を受け取り、propose_menu を呼ぶ
     P キー       → 集計の数字を Gemini に知らせ、メニューを頼む(Gemini が無ければ、すぐ決まりで作る)
-    選手が声で頼む → Gemini が propose_menu を呼ぶ(いつでも受け付けて検査する)
     propose_menu → 検査。通れば「提案」として画面に出す。通らなければ理由を返して言い直させる(1 回まで)。
                    それでもだめ・返事が来ない・切れた → 決まりで作ったメニュー(どちらを使ったかを画面と記録に出す)
-    N キー       → 提案を選ぶ(MenuRunner を作る)。**始めるのは、今ある F キー・M キー・声の「スタート」だけ**
-    B キー       → メニューをやめる
+    「それでお願い」→ Gemini が accept_menu を呼ぶ(N キーと同じ)。提案を選ぶ(MenuRunner を作る)。
+                   **始めるのは、今ある F キー・M キー・声の「スタート」だけ**
+    「メニューをやめて」→ Gemini が cancel_menu を呼ぶ(B キーと同じ)
     E キー / メニューが終わった → 集計の数字を知らせ、2 文以内のアドバイスを話してもらう(文字起こしを画面と記録に)
                    Gemini が使えなければ、決まった形の一言を画面に出す
+    選手が声でアドバイスを頼む → Gemini が get_practice_summary を呼ぶ → 集計の数字を関数の結果として返す
+                   (E キーと同じ数字。返事の文字起こしを画面と記録に)
 
 このファイルは発射機を動かさない。自動発射を始めることはしない。
 """
@@ -54,6 +58,10 @@ class MenuPlanner:
 
     # ---- 使えるか ----
 
+    def _gemini_connected(self) -> bool:
+        a = self.assistant
+        return a is not None and a.uses_gemini and getattr(a.live, "connected", False)
+
     def _gemini_ok(self, now: float) -> bool:
         a = self.assistant
         return a is not None and a.uses_gemini and a.can_notify(now, 0.0)
@@ -91,10 +99,12 @@ class MenuPlanner:
         if menu is not None:
             self._waiting_since = None
             self.proposal = menu
-            self.note = "Gemini のメニューを画面に出しました(N キーで選ぶ)"
+            self.note = "Gemini のメニューを画面に出しました(声で「それでお願い」と言うと選びます)"
             self.record("メニュー", f"{menu.source}: {menu.describe()}")
-            self.assistant.answer_tool(call, True, "画面に出しました。選手が N キーで選び、"
-                                                   "スタートで始めます(提案しただけでは発射は始まりません)")
+            log.info("メニューの提案(%s): %s", menu.source, menu.describe())
+            self.assistant.answer_tool(call, True, f"画面に出しました: {menu.describe()}。内容を短く読み上げ、"
+                                                   "選手がそれでよいと言ったら accept_menu を、やめると言ったら cancel_menu を"
+                                                   "呼んでください(提案しただけでは発射は始まりません)")
             return
         reason = "; ".join(errors)
         self.record("メニュー", f"Gemini の提案を受け付けなかった: {reason}")
@@ -128,12 +138,13 @@ class MenuPlanner:
         self.proposal = rule_menu(s, self.allowed_arcs, why)
         self.note = why
         self.record("メニュー", f"{SOURCE_RULE}: {self.proposal.describe()}({self.proposal.note})")
+        log.info("メニューの提案(%s): %s", SOURCE_RULE, self.proposal.describe())
 
     # ---- 人が選ぶ・やめる ----
 
     def accept(self) -> Optional[MenuRunner]:
         if self.proposal is None:
-            self.note = "選べるメニューがありません(P キーで頼む)"
+            self.note = "選べるメニューがありません(声で「メニューを作って」と頼む)"
             return None
         self.runner = MenuRunner(self.proposal)
         self.record("メニュー", f"選んだ({self.proposal.source}): {self.proposal.describe()}")
@@ -163,6 +174,30 @@ class MenuPlanner:
         self.note = "Gemini が使えないので、決まった形の一言を出しました"
         self.record("アドバイス", f"決まり: {self.advice[1]}")
 
+    def on_summary_call(self, call, now: float) -> None:
+        """Gemini の get_practice_summary:E キー・P キーと同じ集計の数字を返す。
+
+        purpose=advice(既定)は選手が声でアドバイスを頼んだとき(返事をアドバイスとして残す)、
+        purpose=menu は声でメニューを頼んだとき。
+        """
+        s = self.summary_fn()
+        if (call.args or {}).get("purpose") == "menu":
+            if s.shots:
+                detail = f"{s.notice_body()}。この数字を根拠に、選手と短く相談して propose_menu でメニューを提案してください。"
+            else:
+                detail = "まだ発射していないので、集計の数字はありません。選手と短く相談して propose_menu でメニューを提案してください。"
+            if self.assistant.answer_tool(call, True, detail):
+                self.note = "声でメニューを頼まれたので、Gemini に集計の数字を渡しました"
+                self.record("メニュー", "声で頼まれた(集計の数字を Gemini に渡した)")
+            return
+        if s.shots:
+            detail = f"{s.notice_body()}。この数字だけを根拠に、2 文以内でアドバイスしてください。"
+        else:
+            detail = "まだ発射していないので、集計の数字はありません。練習してから聞いてもらうよう伝えてください。"
+        if self.assistant.answer_tool(call, True, detail, tag=TAG_ADVICE):
+            self.note = "声で頼まれたので、Gemini に集計の数字を渡しました"
+            self.record("アドバイス", "声で頼まれた(集計の数字を Gemini に渡した)")
+
     # ---- 画面 ----
 
     def screen_lines(self, now: float) -> List[str]:
@@ -170,7 +205,9 @@ class MenuPlanner:
         if self.runner is not None:
             lines.append(self.runner.describe(now))
         if self.proposal is not None:
-            lines.append(f"メニューの提案({self.proposal.source}): {self.proposal.describe()}  [N 選ぶ / B やめる]")
+            how = ("声で「それでお願い」で選ぶ /「メニューをやめて」" if self._gemini_connected()
+                   else "N キーで選ぶ / B キーでやめる")
+            lines.append(f"メニューの提案({self.proposal.source}): {self.proposal.describe()}  [{how}]")
         if self.note:
             lines.append(f"  {self.note}")
         if self.advice is not None:

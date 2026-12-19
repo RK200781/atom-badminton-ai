@@ -4,6 +4,9 @@
 一定以上の音量で始まり、SEG_END_SILENCE_SEC 静かになったら終わり。短すぎるものは捨て、長すぎるものは
 SEG_MAX_SEC で区切る。通信やスレッドは扱わない(feed に音を入れると、区切れた発話を返す)。
 
+しきい値は周りの音に合わせて上げる(SEG_ADAPTIVE):直近 SEG_NOISE_WINDOW_SEC の音量の小さい方から
+SEG_NOISE_PERCENTILE % を「周りの音」とし、それに余裕を足す。固定の値(SEG_START_DBFS / SEG_CONTINUE_DBFS)は下限。
+
 時間の長さはサンプル数で数える(受信が遅れても長さは変わらない)。遅れの計算に使う時刻だけは、
 PC がその音を受け取った時刻(time.monotonic())を使う。
 """
@@ -37,6 +40,13 @@ class SegmenterConfig:
     max_sec: float = settings.SEG_MAX_SEC
     preroll_sec: float = settings.SEG_PREROLL_SEC
     tail_sec: float = settings.SEG_TAIL_SEC
+    adaptive: bool = settings.SEG_ADAPTIVE
+    noise_window_sec: float = settings.SEG_NOISE_WINDOW_SEC
+    noise_percentile: float = settings.SEG_NOISE_PERCENTILE
+    noise_min_sec: float = settings.SEG_NOISE_MIN_SEC
+    start_margin_db: float = settings.SEG_START_MARGIN_DB
+    continue_margin_db: float = settings.SEG_CONTINUE_MARGIN_DB
+    start_max_dbfs: float = settings.SEG_START_MAX_DBFS
 
 
 @dataclass
@@ -66,6 +76,13 @@ class Segmenter:
         self._tail_frames = int(round(c.tail_sec / c.frame_sec))
         self._max_frames = max(1, int(round(c.max_sec / c.frame_sec)))
         self.discarded = 0          # 短すぎて捨てた数(reset では戻さない)
+        # 周りの音(reset では戻さない:部屋の音は接続が切れても変わらない)
+        self._levels = collections.deque(maxlen=max(1, int(round(c.noise_window_sec / c.frame_sec))))
+        self._noise_min_frames = max(1, int(round(c.noise_min_sec / c.frame_sec)))
+        self._since_noise_update = 0
+        self.noise_floor_dbfs = None        # 周りの音(まだ分からなければ None)
+        self.start_dbfs = c.start_dbfs      # 今使っているしきい値
+        self.continue_dbfs = c.continue_dbfs
         self.reset()
 
     def reset(self) -> None:
@@ -114,11 +131,27 @@ class Segmenter:
         utt = self._finish(now, forced=False)
         return [utt] if utt is not None else []
 
+    def _update_noise(self, level: float) -> None:
+        c = self.cfg
+        if level <= -119.0:         # 抜けたパケットを埋めた無音は、周りの音に数えない
+            return
+        self._levels.append(level)
+        self._since_noise_update += 1
+        if len(self._levels) < self._noise_min_frames or self._since_noise_update < 25:   # 0.5 秒ごとに出し直す
+            return
+        self._since_noise_update = 0
+        floor = float(np.percentile(np.fromiter(self._levels, float), c.noise_percentile))
+        self.noise_floor_dbfs = floor
+        self.start_dbfs = max(c.start_dbfs, min(c.start_max_dbfs, floor + c.start_margin_db))
+        self.continue_dbfs = min(self.start_dbfs, max(c.continue_dbfs, floor + c.continue_margin_db))
+
     def _feed_frame(self, frame, recv_time, stick_ms):
         level = dbfs(frame)
         self.level_dbfs = level
+        if self.cfg.adaptive:
+            self._update_noise(level)
         if not self._active:
-            if level >= self.cfg.start_dbfs:
+            if level >= self.start_dbfs:
                 self._active = True
                 self._frames = list(self._preroll) + [frame]
                 self._speech_start = len(self._frames) - 1
@@ -134,7 +167,7 @@ class Segmenter:
 
         self._frames.append(frame)
         self._peak = max(self._peak, level)
-        if level >= self.cfg.continue_dbfs:
+        if level >= self.continue_dbfs:
             self._last_loud = len(self._frames) - 1
             self._silent_run = 0
             self._last_loud_time = recv_time

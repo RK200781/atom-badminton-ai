@@ -71,7 +71,12 @@ ACTIVE = "active"               # 音声が戻ったので、これからつな�
 TOOL_START = "start_launcher"
 TOOL_STOP = "stop_launcher"
 TOOL_MENU = "propose_menu"      # 段階6:練習メニューの提案(発射機は動かさない。プログラムが検査し、人が選んで始める)
-TOOL_KINDS = {TOOL_START: "start", TOOL_STOP: "stop", TOOL_MENU: "menu"}
+TOOL_SUMMARY = "get_practice_summary"   # 段階6:練習の集計の数字を受け取る(選手が声でアドバイス・メニューを頼んだとき)
+TOOL_MENU_ACCEPT = "accept_menu"        # 段階6:画面に出ている提案を選ぶ(N キーと同じ。発射は始めない)
+TOOL_MENU_CANCEL = "cancel_menu"        # 段階6:メニューをやめる(B キーと同じ)
+TOOL_KINDS = {TOOL_START: "start", TOOL_STOP: "stop", TOOL_MENU: "menu", TOOL_SUMMARY: "summary",
+              TOOL_MENU_ACCEPT: "menu_accept", TOOL_MENU_CANCEL: "menu_cancel"}
+MENU_TOOL_KINDS = ("menu", "menu_accept", "menu_cancel")   # メインのループの MenuPlanner に渡す
 _MENU_SET_SCHEMA = {
     "type": "OBJECT",
     "properties": {
@@ -94,6 +99,18 @@ FUNCTION_DECLARATIONS = [
      "parameters": {"type": "OBJECT",
                     "properties": {"sets": {"type": "ARRAY", "items": _MENU_SET_SCHEMA}},
                     "required": ["sets"]}},
+    {"name": TOOL_SUMMARY,
+     "description": "今の練習の集計の数字(発射の数・打ち返し・空振り・成功率など)を受け取る。"
+                    "選手がアドバイスや練習の様子を聞いたとき(purpose=advice)、練習メニューを頼んだとき(purpose=menu)に呼ぶ。"
+                    "返ってきた数字だけを根拠に答える。",
+     "parameters": {"type": "OBJECT",
+                    "properties": {"purpose": {"type": "STRING", "enum": ["advice", "menu"],
+                                               "description": "advice=アドバイス・練習の様子、menu=練習メニューを作る"}}}},
+    {"name": TOOL_MENU_ACCEPT,
+     "description": "画面に出ている練習メニューの提案を選ぶ。選手が提案でよいと言ったときに呼ぶ。発射は始まらない"
+                    "(始めるのは選手の「スタート」)。"},
+    {"name": TOOL_MENU_CANCEL,
+     "description": "練習メニューをやめる(提案・選んだメニューとも)。選手がメニューをやめたいと言ったときに呼ぶ。"},
 ]
 
 

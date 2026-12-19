@@ -99,6 +99,7 @@ class VoicePipeline:
         self.segmenter = Segmenter(segmenter_config)
         self._seg_lock = threading.Lock()
         self._lost_in_utterance = 0     # 区切り中の発話の間に、連番の抜けを無音で埋めた数
+        self._noise_logged_t = None     # 周りの音を最後にログに出した時刻
         self._audio_listener = audio_listener
         self._last_voice_time = None    # 最後に声(区切りの音量以上)があった音を受け取った時刻(monotonic)
         self._results: "queue.Queue[VoiceResult]" = queue.Queue()
@@ -189,9 +190,23 @@ class VoicePipeline:
                     self._lost_in_utterance = 0
                 if not self.segmenter.active:
                     self._lost_in_utterance = 0
+            noise = self._noise_line(recv_time)
+        if noise:
+            log.info(noise)
         for utt in utterances:
             log.info("発話を区切りました(%.1f 秒%s)。", utt.speech_sec, "、最長で区切り" if utt.forced else "")
             self.transcriber.submit(utt)
+
+    def _noise_line(self, now: float) -> str:
+        """SEG_NOISE_LOG_SEC ごとに、周りの音と区切りのしきい値の 1 行(それ以外は "")。_seg_lock の中で呼ぶ。"""
+        seg = self.segmenter
+        if seg.noise_floor_dbfs is None:
+            return ""
+        if self._noise_logged_t is not None and now - self._noise_logged_t < settings.SEG_NOISE_LOG_SEC:
+            return ""
+        self._noise_logged_t = now
+        return (f"周りの音 {seg.noise_floor_dbfs:.1f} dBFS → 区切りのしきい値:始まり {seg.start_dbfs:.1f}・"
+                f"続き {seg.continue_dbfs:.1f} dBFS")
 
     def _on_disconnect(self) -> None:
         with self._seg_lock:

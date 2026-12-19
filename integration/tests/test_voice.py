@@ -192,6 +192,45 @@ class SegmenterTest(unittest.TestCase):
         self.assertTrue(utts[0].forced and utts[1].forced)
         self.assertFalse(utts[2].forced)
 
+    def noise(self, sec, amplitude=400, seed=0):
+        """周りの音(白色雑音。amplitude 400 で約 -38dBFS:固定の CONTINUE -41 より大きい)。"""
+        rng = np.random.default_rng(seed)
+        return (rng.standard_normal(int(sec * RATE)) * amplitude).astype(np.int16)
+
+    def test_loud_room_still_ends_on_silence(self):
+        """2026-12-19:周りの音が CONTINUE より大きいと、静かになったと判定されず 15 秒で区切られていた。"""
+        room = self.noise(20.0)
+        self.assertGreater(dbfs(room), settings.SEG_CONTINUE_DBFS)
+        speech = room.copy()
+        speech[int(5 * RATE):int(6.5 * RATE)] += tone(1.5)          # 5〜6.5 秒に声
+        seg = Segmenter()
+        utts = self.feed_in_chunks(seg, speech)
+        self.assertEqual(len(utts), 1)
+        self.assertFalse(utts[0].forced)
+        self.assertAlmostEqual(utts[0].speech_sec, 1.5, delta=0.1)
+        self.assertAlmostEqual(utts[0].finalized_time, 6.5 + settings.SEG_END_SILENCE_SEC, delta=0.1)
+        self.assertAlmostEqual(seg.noise_floor_dbfs, dbfs(room), delta=3.0)
+        self.assertGreater(seg.continue_dbfs, dbfs(room))
+        # 固定のしきい値だけなら、15 秒で区切られる(以前の動き)
+        fixed = self.feed_in_chunks(Segmenter(SegmenterConfig(adaptive=False)), speech)
+        self.assertTrue(fixed[0].forced)
+
+    def test_quiet_room_keeps_fixed_thresholds(self):
+        seg = Segmenter()
+        self.feed_in_chunks(seg, self.noise(3.0, amplitude=20))        # 約 -64dBFS
+        self.assertEqual((seg.start_dbfs, seg.continue_dbfs), (settings.SEG_START_DBFS, settings.SEG_CONTINUE_DBFS))
+
+    def test_very_loud_room_start_threshold_capped(self):
+        seg = Segmenter()
+        self.feed_in_chunks(seg, self.noise(3.0, amplitude=2000))      # 約 -24dBFS
+        self.assertEqual(seg.start_dbfs, settings.SEG_START_MAX_DBFS)  # 声で始まるよう、上げすぎない
+        self.assertLessEqual(seg.continue_dbfs, seg.start_dbfs)
+
+    def test_filled_silence_not_counted_as_room(self):
+        seg = Segmenter()
+        self.feed_in_chunks(seg, np.concatenate([self.noise(2.0), silence(8.0)]))   # 抜けを埋めた無音
+        self.assertAlmostEqual(seg.noise_floor_dbfs, dbfs(self.noise(2.0)), delta=3.0)
+
     def test_reset_drops_partial(self):
         seg = Segmenter()
         self.feed_in_chunks(seg, tone(0.6))

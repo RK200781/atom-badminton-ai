@@ -15,7 +15,7 @@ from menu import (DONE, RESTING, SOURCE_GEMINI, SOURCE_RULE, MenuRunner, menu_ar
 from practice_plan import TAG_ADVICE, MenuPlanner  # noqa: E402
 from summary import PracticeSummary, rule_advice, summarize  # noqa: E402
 from voice.commands import NONE, classify  # noqa: E402
-from voice.live import TOOL_MENU, ToolCall  # noqa: E402
+from voice.live import TOOL_MENU, TOOL_MENU_ACCEPT, TOOL_MENU_CANCEL, TOOL_SUMMARY, ToolCall  # noqa: E402
 
 BASE = config.AUTO_FIRE_INTERVAL_SEC
 
@@ -180,6 +180,7 @@ class FakeAssistant:
         self.live = FakeLive()
         self.notices = []
         self.answers = []
+        self.answer_tags = []
         self.replies = []
 
     def can_notify(self, now, quiet):
@@ -189,8 +190,9 @@ class FakeAssistant:
         self.notices.append((text, tag, reply))
         return self.ok
 
-    def answer_tool(self, call, accepted, detail):
+    def answer_tool(self, call, accepted, detail, tag=""):
         self.answers.append((accepted, detail))
+        self.answer_tags.append(tag)
         return True
 
     def take_notice_replies(self):
@@ -304,6 +306,51 @@ class PlannerTest(unittest.TestCase):
         lines = p.screen_lines(5.0)
         self.assertTrue(any("アドバイス(Gemini)" in x for x in lines))
 
+    def test_advice_asked_by_voice_gets_numbers(self):
+        """選手が声でアドバイスを頼み、Gemini が get_practice_summary を呼んだら、E キーと同じ数字を返す。"""
+        a = FakeAssistant()
+        p = self.make(a)
+        p.on_summary_call(ToolCall("s1", TOOL_SUMMARY, "summary", 0.0, 1), 1.0)
+        accepted, detail = a.answers[-1]
+        self.assertTrue(accepted)
+        self.assertIn("練習の集計 発射=4", detail)
+        self.assertIn("2 文以内", detail)
+        self.assertEqual(a.answer_tags[-1], TAG_ADVICE)          # 返事をアドバイスとして画面に出す
+        self.assertEqual(a.notices, [])                          # 知らせは送らない(関数の結果で返す)
+        a.replies = [(TAG_ADVICE, "振らない球が多いので、まず振ってみましょう。")]
+        p.poll(5.0)
+        self.assertEqual(p.advice, ("Gemini", "振らない球が多いので、まず振ってみましょう。"))
+        self.assertTrue(any("声で頼まれた" in t for k, t in self.records if k == "アドバイス"))
+
+    def test_advice_asked_by_voice_with_zero_shots(self):
+        a = FakeAssistant()
+        p = self.make(a, PracticeSummary())
+        p.on_summary_call(ToolCall("s1", TOOL_SUMMARY, "summary", 0.0, 1), 1.0)
+        accepted, detail = a.answers[-1]
+        self.assertTrue(accepted)
+        self.assertIn("まだ発射していない", detail)
+        self.assertNotIn("練習の集計", detail)
+
+    def test_menu_asked_by_voice_gets_numbers_without_advice_tag(self):
+        a = FakeAssistant()
+        p = self.make(a)
+        p.on_summary_call(ToolCall("s1", TOOL_SUMMARY, "summary", 0.0, 1, {"purpose": "menu"}), 1.0)
+        accepted, detail = a.answers[-1]
+        self.assertTrue(accepted)
+        self.assertIn("練習の集計 発射=4", detail)
+        self.assertIn("propose_menu", detail)
+        self.assertEqual(a.answer_tags[-1], "")                  # メニューの相談はアドバイスとして残さない
+
+    def test_proposal_answer_has_menu_for_reading_aloud(self):
+        a = FakeAssistant()
+        p = self.make(a)
+        p.on_menu_call(call({"sets": [good_set()]}), 1.0)
+        self.assertIn(p.proposal.describe(), a.answers[-1][1])  # Gemini が読み上げられるよう、内容を返す
+        self.assertIn("accept_menu", a.answers[-1][1])
+        self.assertTrue(any("それでお願い" in x for x in p.screen_lines(1.0)))   # つながっていれば声での選び方
+        a.live.connected = False
+        self.assertTrue(any("N キー" in x for x in p.screen_lines(1.0)))        # 切れていればキー(予備)
+
     def test_advice_with_zero_shots_uses_rule(self):
         a = FakeAssistant()
         p = self.make(a, PracticeSummary())
@@ -399,6 +446,32 @@ class StepMenuTest(unittest.TestCase):
         self.am.handle_menu_key(p, c, ord("b"), 1.0)
         self.assertIsNone(c.menu_interval_sec)
         self.assertIsNone(p.runner)
+
+    def test_voice_accept_and_cancel(self):
+        """声:accept_menu は N キー、cancel_menu は B キーと同じ。どちらも発射は始めない。"""
+        p, c = self.planner([good_set(shots=5)]), FakeController()
+        a = FakeAssistant()
+        p.assistant = a
+        c.fire()
+        self.am.handle_menu_call(p, c, a, ToolCall("a1", TOOL_MENU_ACCEPT, "menu_accept", 0.0, 1), 0.0)
+        accepted, detail = a.answers[-1]
+        self.assertTrue(accepted)
+        self.assertIn("スタート", detail)
+        self.assertIsNotNone(p.runner)
+        self.assertEqual(c.menu_interval_sec, BASE + 2)
+        self.assertEqual(c.enabled, 0)
+        for _ in range(5):                                    # 選ぶ前の発射は数えない
+            c.fire()
+        self.am.step_menu(p, c, 1.0)
+        self.assertEqual(len(c.disabled), 1)
+        self.am.handle_menu_call(p, c, a, ToolCall("a2", TOOL_MENU_ACCEPT, "menu_accept", 0.0, 1), 2.0)
+        self.assertFalse(a.answers[-1][0])                    # もう提案がない
+        self.am.handle_menu_call(p, c, a, ToolCall("c1", TOOL_MENU_CANCEL, "menu_cancel", 0.0, 1), 3.0)
+        self.assertTrue(a.answers[-1][0])
+        self.assertIsNone(p.runner)
+        self.assertIsNone(c.menu_interval_sec)
+        self.am.handle_menu_call(None, c, a, ToolCall("c2", TOOL_MENU_CANCEL, "menu_cancel", 0.0, 1), 4.0)
+        self.assertFalse(a.answers[-1][0])                    # --no-menu
 
     def test_keys_and_flag(self):
         p, c = self.planner([good_set()]), FakeController()

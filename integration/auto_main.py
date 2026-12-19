@@ -26,9 +26,11 @@
     H        弾道 ドライブ(角度・強さ固定、左右だけ人に向ける)⇔ 高い弾道(ロブ)
     Z/X/C    直前の発射の結果:足りない / ちょうど / 超えた
     (段階5)  スイングごとの関節の角度(目安)を画面と practice_logs/<セッション>/form.csv に出す。--no-form で切る
-    P        練習メニューを頼む(Gemini Live。使えなければ決まりで作る。段階6)
-    N        画面に出ているメニューを選ぶ(始めるのは F キー・M キー・「スタート」。球数に達したら自動発射はオフ)
-    B        メニューをやめる
+    P        練習メニューを頼む(Gemini Live。使えなければ決まりで作る。段階6)。ふだんは声で「メニューを作って」
+    N        画面に出ているメニューを選ぶ(始めるのは F キー・M キー・「スタート」。球数に達したら自動発射はオフ)。
+             ふだんは声で「それでお願い」
+    B        メニューをやめる。ふだんは声で「メニューをやめて」
+             (P/N/B は Gemini Live が使えないときなどの予備。画面の操作の説明には出さない)
     E        練習のまとめ:集計の数字から、2 文以内のアドバイス(Gemini Live。使えなければ決まった形の一言)
     T        ラケット(StickS3)を RACKET1 → RACKET2 → … → RACKET10 → RACKET1 の順に切り替える(画面の上の「ラケット切り替え」ボタンを押しても同じ。
              押すまでは、先に届いた方を使う。押した後は、選んだ方だけを使う)
@@ -184,7 +186,9 @@ class AutoScreen(manual.Screen):
             ("結果: 受け手が取りに行けば自動判定  Z:足りない X:ちょうど C:超えた(見送ったとき)", GRAY),
             ("1:発射  2/3/4:強さ 弱/中/強  5:ローラー停止  W/S:pitch -/+  A/D:yaw -/+", GRAY),
             ("スペース:停止  R:モーター再開  Q:終了   結果はターミナルに入力(help で例)", GRAY),
-            ("J/K/L:打ち返した/空振り/振らなかった  P:メニューを頼む N:選ぶ B:やめる  E:練習のまとめ", GRAY),
+            ("J/K/L:打ち返した/空振り/振らなかった  E:練習のまとめ", GRAY),
+            ("メニュー:声で「メニューを作って」→「それでお願い」で選ぶ →「スタート」で始める(「メニューをやめて」でやめる)",
+             GRAY),
             ("T:ラケット切り替え(RACKET1〜10 を順に。上のボタンでも)", GRAY),
         ]
 
@@ -229,9 +233,9 @@ class AutoScreen(manual.Screen):
                 lines.append(("  自動発射: 条件がそろいました", GREEN))
         if a.speed_learn is not None:
             lines.extend(speed_learn_lines(a.speed_learn))
+        lines.extend(self.menu_lines)       # 声の表示より上に出す(下の方だと気づきにくい)
         if self.voice_lines is not None:
             lines.extend(self.voice_lines)
-        lines.extend(self.menu_lines)
         lines.append((f"  学習: {a.model_text}", GRAY))
         lines.append((f"  録画: {a.video_name or 'していません'}", GRAY))
         for shot in reversed(a.recent_shots):
@@ -435,18 +439,48 @@ def handle_menu_key(planner, controller, key: int, now: float) -> bool:
     if ch == "p":
         planner.request(now)
     elif ch == "n":
-        runner = planner.accept()
-        if runner is not None:
-            # 選んだ時点の発射の数から数える(選んだ後の最初の発射も数え漏れないように)
-            planner._seen_runner, planner._seen_shots = runner, len(controller.shot_log.session_shots())
-            apply_menu_set(planner, controller, force=True)
+        select_menu(planner, controller)
     elif ch == "b":
-        planner.cancel()
-        controller.menu_interval_sec = None
+        cancel_menu(planner, controller)
     elif ch == "e":
         planner.request_advice(now)
     log.info("メニュー: %s", planner.note)
     return True
+
+
+def select_menu(planner, controller):
+    """画面に出ている提案を選ぶ(N キー・声の accept_menu)。発射は始めない。選べなければ None。"""
+    runner = planner.accept()
+    if runner is not None:
+        # 選んだ時点の発射の数から数える(選んだ後の最初の発射も数え漏れないように)
+        planner._seen_runner, planner._seen_shots = runner, len(controller.shot_log.session_shots())
+        apply_menu_set(planner, controller, force=True)
+    return runner
+
+
+def cancel_menu(planner, controller) -> None:
+    """メニューをやめる(B キー・声の cancel_menu)。"""
+    planner.cancel()
+    controller.menu_interval_sec = None
+
+
+def handle_menu_call(planner, controller, voice, call, now: float) -> None:
+    """Gemini の propose_menu / accept_menu / cancel_menu を受け持つ。発射機は動かさない。"""
+    if planner is None:
+        voice.answer_tool(call, False, "練習メニューは使っていません(--no-menu)")
+        return
+    if call.kind == "menu":
+        planner.on_menu_call(call, now)
+    elif call.kind == "menu_accept":
+        if select_menu(planner, controller) is None:
+            voice.answer_tool(call, False, "選べるメニューがありません。先に propose_menu で提案してください")
+        else:
+            voice.answer_tool(call, True, "選びました。発射はまだ始まりません。始めるときは、選手に「スタート」と"
+                                          "言ってもらってください")
+    elif call.kind == "menu_cancel":
+        cancel_menu(planner, controller)
+        voice.answer_tool(call, True, "メニューをやめました")
+    log.info("メニュー: %s", planner.note)
 
 
 def apply_menu_set(planner, controller, force: bool = False) -> None:
@@ -800,7 +834,7 @@ def parse_args(argv=None):
                                           f"強さと発射の速さの対応表を集め直す(既定 {config.SPEED_LEARN_SHOTS} 発)")
     parser.add_argument("--no-swing", action="store_true", help="IMU によるスイングの検出を使わない")
     parser.add_argument("--no-menu", action="store_true",
-                        help="練習メニューと練習後のアドバイス(P/N/B/E キー、propose_menu)を使わない")
+                        help="練習メニューと練習後のアドバイス(P/N/B/E キー、propose_menu、get_practice_summary)を使わない")
     parser.add_argument("--no-form", action="store_true", help="フォームの評価(関節の角度)を使わない")
     parser.add_argument("--hand", choices=["right", "left"], default=config.FORM_DOMINANT_ARM,
                         help="利き腕(フォームの肘・肩の角度に使う)")
@@ -910,11 +944,13 @@ def main(argv=None) -> int:
                         voice_log.write(item.whisper)
                         last_voice_result = item.whisper
                     if item.menu_call is not None:
+                        handle_menu_call(planner, controller, voice, item.menu_call, time.monotonic())
+                    if item.summary_call is not None:
                         if planner is not None:
-                            planner.on_menu_call(item.menu_call, time.monotonic())
-                            log.info("メニュー: %s", planner.note)
+                            planner.on_summary_call(item.summary_call, time.monotonic())
+                            log.info("アドバイス: %s", planner.note)
                         else:
-                            voice.answer_tool(item.menu_call, False, "練習メニューは使っていません(--no-menu)")
+                            voice.answer_tool(item.summary_call, False, "練習の集計は使っていません(--no-menu)")
                     if item.command is not None:
                         action = voice_control.handle(item.command, camera_ok=camera_worker is not None)
                         voice.report(item.command, action)
@@ -968,7 +1004,7 @@ def main(argv=None) -> int:
                 try:
                     planner.allowed_arcs = menu_arcs_for(controller)    # モードを切り替えたら、提案もそれに合わせる
                     step_menu(planner, controller, time.monotonic(), plog)
-                    screen.menu_lines = [(t, WHITE) for t in planner.screen_lines(time.monotonic())]
+                    screen.menu_lines = [(t, YELLOW) for t in planner.screen_lines(time.monotonic())]
                 except Exception as e:      # メニューの不具合:安全側に倒して自動発射を切り、メニューだけをやめる
                     log.error("練習メニューでエラー(%s: %s)。自動発射をオフにして、メニューをやめます。", type(e).__name__, e)
                     controller.disable("練習メニューの不具合")
