@@ -18,7 +18,7 @@
 | `tests/` | テスト | 新規 |
 
 - コードはこのフォルダの中で完結している(外のコードは import しない)。
-- 学習済みモデル `runs/shuttlecock_v2/weights/best.pt` は、コピーせず元の場所を参照する(`config.YOLO_MODEL_PATH`)。
+- 学習済みモデル `runs/shuttlecock_v3/weights/best.pt` は、コピーせず元の場所を参照する(`config.YOLO_MODEL_PATH`)。
 - 録画(`recordings/`)と結果(`results/`)は Git の管理外(人が映るため)。
 
 ## 1. 録画する(Windows の PowerShell)

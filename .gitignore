@@ -15,7 +15,14 @@ datasets/
 # 学習を再実行すれば生成できるため、モデルの重み・学習ログは管理しない
 *.pt
 *.pth
-runs/
+runs/*
+# 本番で使うモデルの重みだけは、pull すればすぐ使えるように Git に入れる(約6MB)。
+# 同じフォルダの学習画像(train_batch*.jpg など)は入れない。
+!runs/shuttlecock_v3/
+runs/shuttlecock_v3/*
+!runs/shuttlecock_v3/weights/
+runs/shuttlecock_v3/weights/*
+!runs/shuttlecock_v3/weights/best.pt
 
 # realtime_pose_detect.py が初回実行時に自動ダウンロードするMediaPipeの
 # Pose Landmarkerモデル(容量が大きく、再ダウンロードで復元できるため)

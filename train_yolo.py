@@ -7,15 +7,20 @@ from ultralytics import YOLO
 def parse_args():
     parser = argparse.ArgumentParser(description="シャトルコック検出モデルの転移学習")
     parser.add_argument(
-        "--name", default="shuttlecock_v2",
+        "--name", default="shuttlecock_v3",
         help="学習結果の保存先フォルダ名(runs/<name>)。既存の学習結果を"
              "上書きしないよう、baselineとは別名を指定すること"
-             "(デフォルト: shuttlecock_v2)。",
+             "(デフォルト: shuttlecock_v3)。",
     )
     parser.add_argument(
         "--epochs", type=int, default=50,
         help="学習エポック数(デフォルト: 50。datasets/merged/data.yaml 統合時の"
              "baselineと同じ値)。",
+    )
+    parser.add_argument(
+        "--workers", type=int, default=4,
+        help="画像を読み込むプロセスの数(デフォルト: 4。検証ではこの2倍になる。"
+             "8 だとメモリ 8GB の WSL で空きがほぼ無くなる)。",
     )
     return parser.parse_args()
 
@@ -37,6 +42,7 @@ def main():
         epochs=args.epochs,
         imgsz=640,
         batch=16,
+        workers=args.workers,
         device=0,             # GPU(RTX3050)を使う指定
         project=PROJECT_DIR,  # 学習結果の保存先フォルダ (runs/<name>)
         name=args.name,

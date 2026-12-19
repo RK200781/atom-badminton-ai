@@ -1,7 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import json
 import os
+import re
 import shutil
+import sys
+import time
 
+import cv2
+import requests
 from dotenv import load_dotenv
 from roboflow import Roboflow
 
@@ -14,6 +21,17 @@ MERGED_DIR = DATASETS_DIR / "merged"
 # ダウンロードする。キーにアクセス権がない場合は警告を出し、
 # adwproj・pradyumnaの2つだけで統合を続行する。
 EXPERIMENT_DIR = DATASETS_DIR / "experiment"
+
+# 発射機の動画27本(2026-10-31 撮影、1本100枚=2700枚)。上と同じ Roboflow プロジェクトに
+# 入っているが、バージョンが作られていないので、画像と枠を1枚ずつ API で取得する。
+# クラス名は発射条件(l15-u10-s2 など)なので、すべて shuttlecock にまとめる。
+LAUNCHER_DIR = DATASETS_DIR / "launcher27"
+LAUNCHER_API = "https://api.roboflow.com/-kz8ad/atom-badminton-ai"
+LAUNCHER_PREFIX = "WIN_20261031_"
+LAUNCHER_SIZE = (1280, 720)      # 本番のカメラと同じ大きさに縮小する(元は 1920x1080)
+# 隣り合うフレームはほぼ同じ絵なので、Roboflow の分割(フレーム単位)は使わず、動画単位で分ける。
+LAUNCHER_VALID = {"c-u0-s2", "c-u20-s3", "l15-u10-s3", "r15-u20-s1"}
+LAUNCHER_TEST = {"c-u10-s1", "l15-u20-s2", "r15-u0-s3"}
 
 SPLITS = ["train", "valid", "test"]
 
@@ -67,6 +85,102 @@ def download_datasets():
         )
 
     return source_dirs
+
+
+def _get(url, **kwargs):
+    """一時的な失敗は間隔をあけて再試行する。APIキーが表示されないよう、例外に URL は含めない。"""
+    for attempt in range(5):
+        try:
+            response = requests.get(url, timeout=40, **kwargs)
+            if response.ok:
+                return response
+        except requests.RequestException:
+            pass
+        time.sleep(2 ** attempt)
+    raise RuntimeError("Roboflow からの取得に失敗しました")
+
+
+def download_launcher(api_key):
+    """発射機の動画の画像と枠を raw/ に取得する(取得済みのものは飛ばす)。"""
+    images_dir = LAUNCHER_DIR / "raw" / "images"
+    json_dir = LAUNCHER_DIR / "raw" / "json"
+    images_dir.mkdir(parents=True, exist_ok=True)
+    json_dir.mkdir(parents=True, exist_ok=True)
+
+    targets = {}
+    offset = 0
+    while True:
+        response = requests.post(
+            f"{LAUNCHER_API}/search", params={"api_key": api_key}, timeout=40,
+            json={"limit": 250, "offset": offset, "fields": ["id", "name"]})
+        if not response.ok:
+            raise RuntimeError(f"画像の一覧を取得できません(HTTP {response.status_code})")
+        page = response.json().get("results", [])
+        if not page:
+            break
+        targets.update((x["id"], x["name"]) for x in page
+                       if x["name"].startswith(LAUNCHER_PREFIX))
+        offset += len(page)
+
+    def fetch(item):
+        image_id, name = item
+        stem = Path(name).stem
+        json_path, image_path = json_dir / f"{stem}.json", images_dir / f"{stem}.jpg"
+        if json_path.exists() and image_path.exists():
+            return
+        info = _get(f"{LAUNCHER_API}/images/{image_id}", params={"api_key": api_key}).json()["image"]
+        info.pop("embedding", None)
+        part = image_path.with_suffix(".part")
+        part.write_bytes(_get(info["urls"]["original"]).content)
+        part.rename(image_path)
+        json_path.write_text(json.dumps(info), encoding="utf-8")
+
+    with ThreadPoolExecutor(12) as pool:
+        list(pool.map(fetch, targets.items()))
+    print(f"発射機の動画の画像: {len(targets)} 枚")
+
+
+def _launcher_split(stem):
+    condition = re.fullmatch(rf"{LAUNCHER_PREFIX}(.+)_mp4-\d+", stem).group(1)
+    if condition in LAUNCHER_VALID:
+        return "valid"
+    return "test" if condition in LAUNCHER_TEST else "train"
+
+
+def prepare_launcher():
+    """raw/ から、縮小した画像と YOLO 形式のラベルを train/valid/test に作る。"""
+    for split in SPLITS:
+        for kind in ("images", "labels"):
+            folder = LAUNCHER_DIR / split / kind
+            if folder.exists():
+                shutil.rmtree(folder)
+            folder.mkdir(parents=True)
+
+    def convert(json_path):
+        stem = json_path.stem
+        out = LAUNCHER_DIR / _launcher_split(stem)
+        annotation = json.loads(json_path.read_text(encoding="utf-8")).get("annotation") or {}
+        lines = []
+        for box in annotation.get("boxes", []):
+            width, height = annotation["width"], annotation["height"]
+            x, y, w, h = (float(box[k]) for k in ("x", "y", "width", "height"))
+            # 画像の外にはみ出した分は切る
+            x1, x2 = max(0.0, x - w / 2) / width, min(width, x + w / 2) / width
+            y1, y2 = max(0.0, y - h / 2) / height, min(height, y + h / 2) / height
+            if x2 <= x1 or y2 <= y1:
+                continue
+            lines.append(f"0 {(x1 + x2) / 2:.6f} {(y1 + y2) / 2:.6f} {x2 - x1:.6f} {y2 - y1:.6f}\n")
+        image = cv2.imread(str(LAUNCHER_DIR / "raw" / "images" / f"{stem}.jpg"))
+        if image is None:
+            raise RuntimeError(f"画像を読めません: {stem}")
+        image = cv2.resize(image, LAUNCHER_SIZE, interpolation=cv2.INTER_AREA)
+        if not cv2.imwrite(str(out / "images" / f"{stem}.jpg"), image, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+            raise RuntimeError(f"画像を保存できません: {stem}")
+        # 発射前のフレームは枠が無い。空のラベルを置き、「シャトル無し」の例として使う
+        (out / "labels" / f"{stem}.txt").write_text("".join(lines), encoding="utf-8")
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(convert, sorted((LAUNCHER_DIR / "raw" / "json").glob("*.json"))))
 
 
 def merge_datasets(source_dirs):
@@ -145,6 +259,23 @@ def merge_datasets(source_dirs):
     print(f"data.yaml を作成しました: {MERGED_DIR / 'data.yaml'}")
 
 
+def existing_dirs():
+    """ダウンロード済みのデータセット(--no-download のとき)。"""
+    return [d for d in (DATASETS_DIR / "adwproj", DATASETS_DIR / "pradyumna", EXPERIMENT_DIR)
+            if d.exists()]
+
+
 if __name__ == "__main__":
-    downloaded_dirs = download_datasets()
-    merge_datasets(downloaded_dirs)
+    # --no-download: 取得済みのデータから datasets/merged/ を作り直すだけ
+    if "--no-download" in sys.argv[1:]:
+        dirs = existing_dirs()
+    else:
+        dirs = download_datasets()
+        try:
+            download_launcher(os.getenv("ROBOFLOW_API_KEY"))
+        except Exception as e:
+            print(f"[警告] 発射機の動画の画像をダウンロードできませんでした: {type(e).__name__}")
+    if any((LAUNCHER_DIR / "raw" / "json").glob("*.json")):
+        prepare_launcher()
+        dirs.append(LAUNCHER_DIR)
+    merge_datasets(dirs)

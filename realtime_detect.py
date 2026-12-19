@@ -41,10 +41,10 @@ BASE_DIR = Path(__file__).resolve().parent
 
 CALIBRATION_YAML = BASE_DIR / "camera_calibration.yaml"
 # 学習済みモデルの重み
-# shuttlecock_v2: adwproj + pradyumna + 自前撮影データ(experiment)を
-# 統合した datasets/merged で学習したモデル。baseline(adwproj+pradyumnaのみ)
-# より Precision/Recall/mAP50 が向上しているため、こちらを主軸として使う。
-MODEL_PATH = BASE_DIR / "runs" / "shuttlecock_v2" / "weights" / "best.pt"
+# shuttlecock_v3: adwproj + pradyumna + 自前撮影データ(experiment)+ 発射機の動画の画像
+# (launcher27)を統合した datasets/merged で学習したモデル。v2 より枠が実物の大きさに近く、
+# 発射機の映像では枠が約半分になる(= 枠の大きさから出す Z は約2倍になる)。
+MODEL_PATH = BASE_DIR / "runs" / "shuttlecock_v3" / "weights" / "best.pt"
 
 # 自動検出したい、あるいは接続を確認したいカメラの名前(部分一致・大文字小文字無視)。
 CAMERA_NAME_KEYWORD = "Elgato Facecam 4K"

@@ -24,8 +24,8 @@ YOLOによる物体検出とカメラキャリブレーションを組み合わ�
 |---|---|
 | `calibrate_camera.py` | `images/calibration/`(`--images-dir` で変更可)内のチェッカーボード画像(内部コーナー9x6、1マス25mm)からカメラキャリブレーションを行い、カメラ行列(fx, fy, cx, cy)・歪み係数・再投影誤差を算出して `camera_calibration.yaml` に保存する |
 | `capture_calibration_images.py` | 検出スクリプトと同じカメラ設定(1280×720・60fps、DirectShow、MJPG)でチェッカーボードを撮影し、`images/calibration_720p/` に保存する(スペースで保存、`q` で終了)。プレビュー上でボードの検出状況と撮影済みの位置を確認できる |
-| `train_yolo.py` | 事前学習済みの `yolov8n.pt` を読み込み、`datasets/merged/data.yaml` を使ってシャトルコック検出モデルを転移学習する(GPU使用、`--epochs`で指定可能・デフォルト50)。結果は `runs/<--nameで指定した名前>/`(デフォルト `shuttlecock_v2`)に保存される |
-| `predict_yolo.py` | 学習済みモデル(`runs/shuttlecock_v2/weights/best.pt`)で `datasets/merged/test/images` に対して推論し、検出結果画像を `runs/predict_test/` に保存する |
+| `train_yolo.py` | 事前学習済みの `yolov8n.pt` を読み込み、`datasets/merged/data.yaml` を使ってシャトルコック検出モデルを転移学習する(GPU使用、`--epochs`で指定可能・デフォルト50)。結果は `runs/<--nameで指定した名前>/`(デフォルト `shuttlecock_v3`)に保存される |
+| `predict_yolo.py` | 学習済みモデル(`runs/shuttlecock_v3/weights/best.pt`)で `datasets/merged/test/images` に対して推論し、検出結果画像を `runs/predict_test/` に保存する |
 | `realtime_detect.py` | `camera_calibration.yaml` の値と学習済みモデルを使い、Webカメラ映像からシャトルコックをリアルタイム検出して距離(X, Y, Z)を推定・表示する。さらに `trajectory_predictor.py` で数百ミリ秒先の軌道(`--floor-y-cm` 指定時は落下地点も)をリアルタイム予測し、映像に重ねて表示する。軌道は `trajectories/` に、予測結果は `trajectories/predictions/` にCSVとして保存される |
 | `trajectory_predictor.py` | リアルタイム軌道予測ロジック。直近0.5秒の検出点に等加速度運動モデルをフィットし直して未来の位置・落下時刻を予測する(`realtime_detect.py` から利用)。単体で実行すると `trajectories/` の記録済みCSVを再生して予測精度(静止仮定との比較)を評価する |
 | `visualize_trajectory.py` | `trajectories/` 内の軌道CSVを読み込み、3D軌跡・時系列グラフ(X/Y/Z、見かけサイズ、confidence)を生成して `trajectories/plots/` に保存する。異常値(低confidence、大きな座標ジャンプ)の統計もターミナルに表示する |
@@ -50,7 +50,7 @@ YOLOによる物体検出とカメラキャリブレーションを組み合わ�
 |---|---|
 | `venv/`, `venv_win/` | Python仮想環境(それぞれLinux/WSL用、Windows用)。`requirements.txt` から再構築できるため管理しない |
 | `datasets/` | `download_datasets.py` でダウンロードした学習用データセット(`adwproj/`, `pradyumna/`)、自前撮影・アノテーション済みデータセット(`experiment/`)、それらを統合した `merged/`。容量が大きく、再取得可能なため管理しない |
-| `runs/` | `train_yolo.py` の学習結果(重み `weights/best.pt`、学習ログ `results.csv` など)や `predict_yolo.py` の推論結果画像。再実行すれば生成できるため管理しない |
+| `runs/`(本番のモデル `runs/shuttlecock_v3/weights/best.pt` だけは管理する) | `train_yolo.py` の学習結果(重み `weights/best.pt`、学習ログ `results.csv` など)や `predict_yolo.py` の推論結果画像。再実行すれば生成できるため管理しない |
 | `images/` | カメラキャリブレーション用に撮影した画像(`images/calibration/`)。撮影者が写り込む可能性があるため管理しない |
 | `trajectories/` | `realtime_detect.py` の実行結果(軌道CSV、予測CSV `trajectories/predictions/`)と `visualize_trajectory.py` / `smooth_and_predict.py` が生成するグラフ・平滑化後CSV(`trajectories/plots/`, `*_smoothed.csv`)。実行のたびに増える計測データのため管理しない |
 | `person_positions/` | `realtime_pose_detect.py` の実行結果(立ち位置ログCSV)。人物の動きが記録されるためプライバシー配慮も兼ねて管理しない |
@@ -71,7 +71,7 @@ YOLOによる物体検出とカメラキャリブレーションを組み合わ�
 | やりたいこと | 必要な手順 | 実行環境 | 目安時間 |
 |---|---|---|---|
 | 🧪 カメラなしで発射判断・軌道予測ロジックを試す | 1 → 2 → 3 → [動作確認](#動作確認カメラなし) | WSL / Windows | 約15分 |
-| 🎥 学習済みモデルでリアルタイム検出を試す | 1 → 2 → 3 → 6(`best.pt` を共有してもらう)→ 8 | Windows | 約30分 |
+| 🎥 学習済みモデルでリアルタイム検出を試す | 1 → 2 → 3 → 6(`best.pt` は Git に入っている)→ 8 | Windows | 約30分 |
 | 🏋️ データセット取得からモデルを学習し直す | 1 → 2 → 3 → 4 → 5 → 6 | WSL(GPU) | 数時間 |
 | 📷 別のカメラに替える | 7 → 8 | Windows | 約30分 |
 
@@ -84,7 +84,7 @@ flowchart LR
     C --> D[4. .env]
     D --> E[5. データセット]
     E --> F[6. 学習]
-    C -.学習済みモデルを共有してもらう.-> F
+    C -.学習済みモデルを使う.-> F
     F --> G[8. リアルタイム検出]
     H[7. キャリブレーション] --> G
 ```
@@ -95,7 +95,7 @@ flowchart LR
 |---|---|---|
 | OS | Windows 11 + WSL2(Ubuntu 24.04 LTS) | すべて |
 | Python | WSL側は 3.12、Windows側は 3.13 で動作確認済み | すべて |
-| NVIDIA GPU + ドライバ | Windows側にドライバを入れる。CUDA 12.4 対応版の PyTorch を使用。GPUがなければ学習は省略して `best.pt` を共有してもらう | 6 |
+| NVIDIA GPU + ドライバ | Windows側にドライバを入れる。CUDA 12.4 対応版の PyTorch を使用。GPUがなければ学習は省略して Git に入っている `best.pt` を使う | 6 |
 | Roboflow アカウント | APIキーの発行に必要 | 4, 5 |
 | Webカメラ | Windows側から認識できるUSBカメラ | 7, 8, 10 |
 | チェッカーボード | 内部コーナー9x6、1マス25mm(印刷したものでOK) | 7 |
@@ -284,7 +284,7 @@ python -c "import torch, ultralytics, cv2, mediapipe; print('torch', torch.__ver
 ```
 
 `CUDA: True` なら学習にGPUを使えます。`False` でも検出・判断ロジックの実行は可能です
-(学習だけは時間がかかりすぎるため、GPU環境で行うか `best.pt` を共有してもらってください)。
+(学習だけは時間がかかりすぎるため、GPU環境で行うか Git に入っている `best.pt` を使ってください)。
 
 > [!NOTE]
 > `roboflow` の依存関係により `opencv-python-headless` も入り、`numpy` は 2.3.5 に
@@ -322,15 +322,17 @@ python download_datasets.py
 | `datasets/adwproj/` | 公開データセット(Roboflow Universe) | 647 / 178 / 86 |
 | `datasets/pradyumna/` | 公開データセット(Roboflow Universe) | 392 / 20 / 10 |
 | `datasets/experiment/` | 自前撮影・アノテーション済み(Roboflowプロジェクト `-kz8ad/atom-badminton-ai` v1) | 234 / 67 / 33 |
-| **`datasets/merged/`** | **上の3つを統合したもの** | **1273 / 265 / 129** |
+| `datasets/launcher27/` | 発射機の動画27本の画像(同じRoboflowプロジェクト。動画単位で分割、クラスは `shuttlecock` に統一、1280×720に縮小) | 2000 / 400 / 300 |
+| **`datasets/merged/`** | **上の4つを統合したもの** | **3273 / 665 / 429** |
 
 統合処理はスクリプト内で以下を行います。
 
-- train/valid/testそれぞれについて、3つのデータセットのimages・labelsを
+- train/valid/testそれぞれについて、4つのデータセットのimages・labelsを
   `datasets/merged/<split>/images`, `labels` にコピー
 - コピー時にファイル名の重複がないか確認し、重複があれば警告してスキップ
 - `datasets/merged/data.yaml`(`nc: 1`, `names: ['shuttlecock']`)を生成
 
+ダウンロード済みのデータから統合だけをやり直すときは `python download_datasets.py --no-download` を使います。
 再実行するたびに `datasets/merged/` は作り直されるため、常にダウンロード済みの
 最新データセットの内容と一致します。何度実行しても問題ありません。
 
@@ -341,7 +343,7 @@ python download_datasets.py
 <summary>⚠️ 「自前撮影データセットをダウンロードできませんでした」と表示される場合</summary>
 
 `.env` のAPIキーのアカウントが、自前撮影データセットのプロジェクトにアクセスできていません。
-このとき統合は公開データセット2種だけで続行されるため、`shuttlecock_v2` と同じモデルは
+このとき統合は公開データセット2種だけで続行されるため、`shuttlecock_v3` と同じモデルは
 再現できません。プロジェクトのあるRoboflowワークスペースに招待してもらい、そのワークスペースの
 APIキーを `.env` に設定してから、もう一度実行してください。
 
@@ -352,17 +354,21 @@ APIキーを `.env` に設定してから、もう一度実行してください
 #### A. 自分で学習する(GPU環境がある場合)
 
 ```bash
-python train_yolo.py --name shuttlecock_v2
+python train_yolo.py --name shuttlecock_v4
 ```
 
 | オプション | デフォルト | 説明 |
 |---|---|---|
-| `--name` | `shuttlecock_v2` | 保存先 `runs/<name>/`。既存の学習結果を上書きしないよう、再学習のたびに別名を指定すること |
+| `--name` | `shuttlecock_v3` | 保存先 `runs/<name>/`。既存の学習結果を上書きしないよう、再学習のたびに別名を指定すること |
 | `--epochs` | 50 | 学習エポック数 |
+| `--workers` | 4 | 画像を読み込むプロセスの数(8 だとメモリ 8GB の WSL で空きがほぼ無くなる) |
 
 学習結果は `runs/<name>/weights/best.pt` に保存されます。**現在は
-`runs/shuttlecock_v2/weights/best.pt` を主軸として使用しています**(adwproj + pradyumna +
-自前撮影データで学習、旧 `shuttlecock_baseline` よりPrecision/Recall/mAP50が向上)。
+`runs/shuttlecock_v3/weights/best.pt` を主軸として使用しています**(adwproj + pradyumna +
+自前撮影データ + 発射機の動画の画像で学習。学習に使っていない動画3本で、飛行中のシャトルの検出が
+`shuttlecock_v2` の 78% から 95% に向上。ただし学習と同じ体育館での値)。
+v2 より枠が小さく(正解に近く)なるため、**枠の大きさから計算する Z は、発射機の映像では v2 の約2倍になります**。
+この重みは Git に入っているので、`git pull` すればそのまま使えます。
 `realtime_detect.py` / `predict_yolo.py` はデフォルトでこのパスを参照するため、
 別名で学習したモデルを使う場合はスクリプト内のパスを書き換えてください。
 
@@ -372,13 +378,13 @@ python train_yolo.py --name shuttlecock_v2
 python predict_yolo.py   # 結果画像は runs/predict_test/ に保存される
 ```
 
-#### B. 学習済みモデルを共有してもらう
+#### B. 学習済みモデルを使う(学習しない場合)
 
-GPU環境がない、またはすぐに `realtime_detect.py` を試したい場合は、チームメンバーから
-学習済みの `best.pt` を共有してもらい、次のパスに配置してください。
+本番で使う学習済みモデルは Git に入っています。`git pull` すれば次のパスに置かれるので、
+学習もファイルの受け渡しも不要です。
 
 ```
-runs/shuttlecock_v2/weights/best.pt
+runs/shuttlecock_v3/weights/best.pt
 ```
 
 ### 7. カメラキャリブレーション
@@ -470,7 +476,7 @@ python visualize_trajectory.py
 
 | 症状 | 確認すること |
 |---|---|
-| モデルが見つからないと言われる | `runs/shuttlecock_v2/weights/best.pt` が存在するか(手順6) |
+| モデルが見つからないと言われる | `runs/shuttlecock_v3/weights/best.pt` が存在するか(手順6) |
 | カメラが開けない | WSLではなくWindows側で実行しているか。他のアプリ(Zoom、Teamsなど)がカメラを使っていないか |
 | 距離(X, Y, Z)が明らかにおかしい | 使っているカメラ・解像度が `camera_calibration.yaml` を作ったときと同じか(手順7) |
 | fpsが低い | `--debug-fps` でcaptureと推論のどちらが遅いか確認する |
@@ -492,7 +498,7 @@ python -m launch_control.demo_sim          # 発射判断のシミュレーシ�
 - [ ] 仮想環境が有効になっている(手順2)
 - [ ] `torch` / `ultralytics` / `cv2` / `mediapipe` がimportできる(手順3)
 - [ ] 単体テストが通る([動作確認](#動作確認カメラなし))
-- [ ] `runs/shuttlecock_v2/weights/best.pt` がある(手順6)
+- [ ] `runs/shuttlecock_v3/weights/best.pt` がある(手順6)
 - [ ] 使うカメラに合った `camera_calibration.yaml` がある(手順7)
 - [ ] Windows側で `realtime_detect.py` のウィンドウが開き、シャトルが検出される(手順8)
 

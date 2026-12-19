@@ -160,7 +160,7 @@ from pathlib import Path as _Path
 REPO_DIR = _Path(__file__).resolve().parent.parent
 
 CALIBRATION_YAML = REPO_DIR / "camera_calibration.yaml"                     # calibrate_camera.py が作る
-YOLO_MODEL_PATH = REPO_DIR / "runs" / "shuttlecock_v2" / "weights" / "best.pt"  # train_yolo.py が作る
+YOLO_MODEL_PATH = REPO_DIR / "runs" / "shuttlecock_v3" / "weights" / "best.pt"  # train_yolo.py が作る
 POSE_MODEL_PATH = REPO_DIR / "weights" / "pose_landmarker_lite.task"       # 無ければ自動ダウンロード
 POSE_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"

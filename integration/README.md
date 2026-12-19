@@ -58,7 +58,7 @@
 | ファイル | 作るもの | config.py の名前 |
 |---|---|---|
 | `camera_calibration.yaml` | `calibrate_camera.py` | `CALIBRATION_YAML` |
-| `runs/shuttlecock_v2/weights/best.pt` | `train_yolo.py` | `YOLO_MODEL_PATH` |
+| `runs/shuttlecock_v3/weights/best.pt` | `train_yolo.py` | `YOLO_MODEL_PATH` |
 | `weights/pose_landmarker_lite.task` | 無ければ起動時に自動ダウンロード | `POSE_MODEL_PATH` |
 | `trajectories/`、`person_positions/`(書き込み) | 統合版と単品スクリプト | `SHUTTLE_CSV_DIR`、`PERSON_CSV_DIR` |
 
