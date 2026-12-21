@@ -305,6 +305,48 @@ def labeled_shot(**kw):
     return Shot(**values)
 
 
+class VoiceModeTest(unittest.TestCase):
+    def say(self, rig, text, latency=0.9):
+        from types import SimpleNamespace
+        from voice.commands import classify
+        from voice_control import VoiceControl
+        return VoiceControl(rig.launcher, rig.ctl).handle(
+            SimpleNamespace(command=classify(text), text=text, latency_sec=latency, dropped=False), camera_ok=True)
+
+    def test_switch_while_stopped_does_not_spin(self):
+        rig = Rig(self)
+        a = self.say(rig, "通常モード")
+        self.assertTrue(a.accepted)
+        self.assertIn("止まったまま", a.detail)
+        self.assertFalse(rig.ctl.beginner or rig.ctl.aim_enabled or rig.ctl.fire_enabled)
+        self.assertEqual(rig.ser.outputs(), [])
+        self.assertTrue(self.say(rig, "初心者モードにして").accepted)
+        self.assertTrue(rig.ctl.beginner)
+        self.assertIn("すでに", self.say(rig, "初心者モード").detail)     # 2 回言っても戻らない
+        self.assertTrue(rig.ctl.beginner)
+
+    def test_switch_while_running_changes_output(self):
+        rig = Rig(self)
+        rig.key("2")
+        rig.run(4.0)
+        self.say(rig, "通常モード")
+        rig.run(4.0)
+        self.assertEqual(rig.feeder.snapshot().speed, config.DRIVE_SPEED)
+        self.assertEqual(rig.ser.outputs()[-1], config.ROLLER_POWER_PERCENT[config.DRIVE_SPEED])
+        self.say(rig, "初心者モード", latency=9.0)                        # 遅くする方は、遅れても受け付ける
+        rig.run(4.0)
+        self.assertEqual(rig.feeder.snapshot().percent, config.BEGINNER_ROLLER_PERCENT)
+        self.assertEqual(rig.ser.fires(), 0)
+
+    def test_refused(self):
+        rig = Rig(self)
+        self.assertFalse(self.say(rig, "通常モード", latency=9.0).accepted)
+        self.assertTrue(rig.ctl.beginner)
+        rig = Rig(self, speed_learn=SpeedLearnPlan(2))
+        self.assertFalse(self.say(rig, "初心者モード").accepted)
+        self.assertFalse(rig.ctl.beginner)
+
+
 class NoCameraTest(unittest.TestCase):
     def test_manual_beginner_drive(self):
         rig = Rig(self)

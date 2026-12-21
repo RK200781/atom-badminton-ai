@@ -74,8 +74,9 @@ TOOL_MENU = "propose_menu"      # 段階6:練習メニューの提案(発射機�
 TOOL_SUMMARY = "get_practice_summary"   # 段階6:練習の集計の数字を受け取る(選手が声でアドバイス・メニューを頼んだとき)
 TOOL_MENU_ACCEPT = "accept_menu"        # 段階6:画面に出ている提案を選ぶ(N キーと同じ。発射は始めない)
 TOOL_MENU_CANCEL = "cancel_menu"        # 段階6:メニューをやめる(B キーと同じ)
+TOOL_MODE = "set_mode"          # 初心者モード / 通常モードの切り替え(G キーと同じ。発射は始めない)
 TOOL_KINDS = {TOOL_START: "start", TOOL_STOP: "stop", TOOL_MENU: "menu", TOOL_SUMMARY: "summary",
-              TOOL_MENU_ACCEPT: "menu_accept", TOOL_MENU_CANCEL: "menu_cancel"}
+              TOOL_MENU_ACCEPT: "menu_accept", TOOL_MENU_CANCEL: "menu_cancel", TOOL_MODE: "mode"}
 MENU_TOOL_KINDS = ("menu", "menu_accept", "menu_cancel")   # メインのループの MenuPlanner に渡す
 _MENU_SET_SCHEMA = {
     "type": "OBJECT",
@@ -111,6 +112,13 @@ FUNCTION_DECLARATIONS = [
                     "(始めるのは選手の「スタート」)。"},
     {"name": TOOL_MENU_CANCEL,
      "description": "練習メニューをやめる(提案・選んだメニューとも)。選手がメニューをやめたいと言ったときに呼ぶ。"},
+    {"name": TOOL_MODE,
+     "description": "初心者モード(ゆっくり)と通常モード(速い)を切り替える。発射は始まらない。"
+                    "選手がモードの名前をはっきり言って頼んだときだけ呼ぶ。",
+     "parameters": {"type": "OBJECT",
+                    "properties": {"mode": {"type": "STRING", "enum": ["beginner", "normal"],
+                                            "description": "beginner=初心者モード、normal=通常モード"}},
+                    "required": ["mode"]}},
 ]
 
 
@@ -121,7 +129,7 @@ class ToolCall:
     kind: str                   # "start" / "stop"(知らない関数なら "")
     received_time: float        # monotonic
     connection: int             # どの接続で届いたか(つなぎ直した後の古い呼び出しには返さない)
-    args: dict = None           # 関数の引数(propose_menu だけが使う)
+    args: dict = None           # 関数の引数(propose_menu・get_practice_summary・set_mode)
 
 
 @dataclass

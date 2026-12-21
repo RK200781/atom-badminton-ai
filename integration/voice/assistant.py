@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import settings
-from .commands import START, STOP, CommandResult, count_ptt_keywords, strip_ptt_keywords
+from .commands import BEGINNER, LABELS, MODE_KINDS, START, STOP, CommandResult, count_ptt_keywords, strip_ptt_keywords
 from .link import FALLBACK, MODE_LABELS, ONLINE, LinkMonitor
 from .live import (ACTIVE, CONNECTED, DISCONNECTED, HEARD, IDLE, INTERRUPTED, MENU_TOOL_KINDS, REPLY, TOOL, TURN_DONE,
                    LiveStatus)
@@ -112,19 +112,20 @@ class AssistantStatus:
 
 
 def gemini_start_refusal(last_voice, last_sound, now: float, max_latency: float,
-                         echo_margin: float = settings.GEMINI_START_ECHO_MARGIN_SEC) -> str:
-    """Gemini の start_launcher を受け付けない理由("" なら受け付けてよい)。
+                         echo_margin: float = settings.GEMINI_START_ECHO_MARGIN_SEC,
+                         refuse: str = "始めません", say: str = "始めて") -> str:
+    """Gemini の start_launcher・set_mode を受け付けない理由("" なら受け付けてよい)。
 
     last_voice:StickS3 のマイクで最後に声があった時刻(なければ None)
     last_sound:PC のスピーカーで最後に音を鳴らした時刻(なければ None)
     """
     if last_voice is None:
-        return "選手の声を聞いていないので、始めません(声で「始めて」と言ってください)"
+        return f"選手の声を聞いていないので、{refuse}(声で「{say}」と言ってください)"
     if now - last_voice > max_latency:
-        return (f"選手の声から {now - last_voice:.1f} 秒たっているので、始めません"
+        return (f"選手の声から {now - last_voice:.1f} 秒たっているので、{refuse}"
                 f"(上限 {max_latency:.0f} 秒。もう一度声で言ってください)")
     if last_sound is not None and last_voice <= last_sound + echo_margin:
-        return "最後に聞こえた声がスピーカーの声と重なっていたので、始めません(もう一度声で言ってください)"
+        return f"最後に聞こえた声がスピーカーの声と重なっていたので、{refuse}(もう一度声で言ってください)"
     return ""
 
 
@@ -187,7 +188,8 @@ class VoiceAssistant:
             self.monitor.start(self._clock())
             if self.announcer is not None:
                 self.announcer.prepare([settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT,
-                                        settings.ANNOUNCE_USER])
+                                        settings.ANNOUNCE_USER, settings.ANNOUNCE_BEGINNER,
+                                        settings.ANNOUNCE_NORMAL])
 
     def stop(self) -> None:
         if self.live is not None:
@@ -250,6 +252,9 @@ class VoiceAssistant:
         if action is not None and self.event_log is not None:
             self.event_log.write("発射機", f"{cmd.source}「{cmd.text}」→ "
                                  f"{'受け付けた' if action.accepted else '受け付けなかった'}:{action.detail}")
+        if (cmd.source == SOURCE_WHISPER and cmd.command.kind in MODE_KINDS and action is not None and action.accepted
+                and self._ptt_open_t is None):      # 話しかけている途中なら言わない(Gemini が答える)
+            self.announce(settings.ANNOUNCE_BEGINNER if cmd.command.kind == BEGINNER else settings.ANNOUNCE_NORMAL)
         if cmd.source != SOURCE_GEMINI or cmd.call is None or self.live is None:
             return
         if action is None:
@@ -412,33 +417,43 @@ class VoiceAssistant:
             if call.kind == "summary":
                 self._log("関数", f"{call.name}(練習の集計を渡す。発射機は動かさない)")
                 return None, VoiceItem(summary_call=call)
-            if call.kind not in (START, STOP):
+            kind = call.kind
+            if kind == "mode":
+                kind = (call.args or {}).get("mode")
+                if kind not in MODE_KINDS:
+                    self._log("関数", f"{call.name}:モードが分からない({kind})")
+                    self.live.send_tool_result(call, False, "mode は beginner か normal にしてください")
+                    return None, None
+            if kind not in (START, STOP) + MODE_KINDS:
                 self._log("関数", f"知らない関数 {call.name}")
                 self.live.send_tool_result(call, False, "その関数はありません")
                 return None, None
             last_voice = self.pipeline.last_voice_time()
-            if call.kind == START:
+            if kind != STOP:
+                label = LABELS[kind]
+                refuse, say = ("始めません", "始めて") if kind == START else ("切り替えません", label)
                 last_sound = getattr(self.player, "last_sound_time", None) if self.player is not None else None
                 if self.ptt and self._ptt_closed_t is not None:
                     # トランシーバー式:Gemini に届くのは「どうぞ」の間の声だけ(スピーカーの声は届かない)。
                     # 秒数は話しかけ終わり(閉じた時刻)から数える
                     last_voice = max(last_voice or self._ptt_closed_t, self._ptt_closed_t)
                     last_sound = None
-                refusal = gemini_start_refusal(last_voice, last_sound, ev.time, self.start_max_latency_sec)
+                refusal = gemini_start_refusal(last_voice, last_sound, ev.time, self.start_max_latency_sec,
+                                               refuse=refuse, say=say)
                 if not refusal and self._notice_active:
-                    refusal = "装置からの知らせへの返事の途中なので、始めません(声で「始めて」と言ってください)"
+                    refusal = f"装置からの知らせへの返事の途中なので、{refuse}(声で「{say}」と言ってください)"
                 if not refusal and (self._last_heard_t is None
                                     or ev.time - self._last_heard_t > settings.GEMINI_START_HEARD_SEC):
-                    refusal = "選手の言葉を聞き取っていないので、始めません(声で「始めて」と言ってください)"
+                    refusal = f"選手の言葉を聞き取っていないので、{refuse}(声で「{say}」と言ってください)"
                 if refusal:
                     self._log("関数", f"{call.name} を受け付けなかった:{refusal}(聞き取り「{self._heard.strip()}」)")
                     log.warning("Gemini の %s を受け付けませんでした:%s", call.name, refusal)
-                    self.last_note = f"Gemini のスタートを受け付けなかった:{refusal}"
+                    self.last_note = f"Gemini の{label}を受け付けなかった:{refusal}"
                     self.live.send_tool_result(call, False, refusal)
                     return None, None
             latency = max(0.0, ev.time - last_voice) if last_voice is not None else 0.0
             text = self._heard.strip() or call.name
-            cmd = VoiceCommand(command=CommandResult(call.kind, matched=call.name, method=METHOD_GEMINI),
+            cmd = VoiceCommand(command=CommandResult(kind, matched=call.name, method=METHOD_GEMINI),
                                text=text, latency_sec=latency, source=SOURCE_GEMINI, call=call)
             self._log("関数", f"{call.name}(聞き取り「{self._heard.strip()}」、声から {latency:.2f} 秒)")
             return None, VoiceItem(command=cmd)
@@ -461,6 +476,17 @@ class VoiceAssistant:
         elif kind == START:
             if self.mode == ONLINE:
                 item.note = "Gemini Live につながっているので、スタートは Gemini に任せます"
+                self.last_note = f"Whisper「{r.text}」: {item.note}"
+                log.info("Whisper「%s」:%s。", r.text, item.note)
+            else:
+                item.command = VoiceCommand(command=r.command, text=r.text, latency_sec=r.latency_sec,
+                                            source=SOURCE_WHISPER)
+        elif kind in MODE_KINDS:
+            # Gemini につながっていても、合図なしで効く(どちらのモードかを言うので、Gemini と重なっても同じ結果になる)
+            u, m = r.utterance, settings.PTT_ECHO_MARGIN_SEC
+            between = getattr(self.player, "sound_between", None)
+            if between is not None and between(u.speech_end_time - u.speech_sec - m, u.speech_end_time + m):
+                item.note = "スピーカーの声と重なっていたので、切り替えません(もう一度言ってください)"
                 self.last_note = f"Whisper「{r.text}」: {item.note}"
                 log.info("Whisper「%s」:%s。", r.text, item.note)
             else:

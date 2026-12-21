@@ -89,7 +89,7 @@ from user_reset import UserReset
 from session_video import SessionVideo
 from shots import MODE_LABELS, ShotLog
 from speed_learn import SpeedLearnPlan
-from voice_control import VoiceControl
+from voice_control import KIND_LABELS, VoiceControl
 
 log = logging.getLogger("launcher.auto_main")
 
@@ -704,10 +704,10 @@ def voice_screen_lines(vs, control: VoiceControl, last_result, assistant_status=
     if control.history:
         a = control.history[-1]
         stamp = datetime.datetime.fromtimestamp(a.wall_time).strftime("%H:%M:%S")
-        what = "スタート" if a.kind == "start" else "ストップ"
+        what = KIND_LABELS[a.kind]
         by = "Gemini の" if a.source == "Gemini" else ""
         if a.accepted:
-            lines.append((f"  {stamp} {by}音声で{what}: {a.detail}", GREEN if a.kind == "start" else RED))
+            lines.append((f"  {stamp} {by}音声で{what}: {a.detail}", RED if a.kind == "stop" else GREEN))
         else:
             lines.append((f"  {stamp} {by}音声で{what}: 受け付けませんでした({a.detail})", YELLOW))
     return lines

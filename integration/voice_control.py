@@ -10,6 +10,8 @@
                  次のときは受け付けない(理由をログと画面に出す):
                    ・カメラが使えない(自動で狙えない)
                    ・話し終わってから判定までの遅れが大きすぎる(古い指示で動き出さないように)
+    「初心者モード」「通常モード」:モードを切り替える(G キーと同じ)。止まっているローラーは回さず、発射も始めない。
+                 通常モードは速くなるので、スタートと同じく、遅れが大きすぎる古い指示は受け付けない。
 
 指示は Whisper の結果(VoiceResult)からも、Gemini Live の関数の呼び出し(voice/assistant.py の VoiceCommand)からも
 同じ形で届く。どちらから来たかは source(「Whisper」/「Gemini」)。どの指示を通すか(Gemini Live につながっている間は
@@ -29,12 +31,14 @@ import config
 log = logging.getLogger("launcher.voice")
 
 START, STOP = "start", "stop"
+BEGINNER, NORMAL = "beginner", "normal"
+KIND_LABELS = {START: "スタート", STOP: "ストップ", BEGINNER: "初心者モード", NORMAL: "通常モード"}
 
 
 @dataclass
 class VoiceAction:
     """音声のコマンドを受けて、何をしたか(画面とログ用)。"""
-    kind: str               # START / STOP
+    kind: str               # START / STOP / BEGINNER / NORMAL
     text: str               # 認識した文
     accepted: bool
     detail: str             # したこと、または受け付けなかった理由
@@ -68,6 +72,8 @@ class VoiceControl:
             action = self._stop(result)
         elif kind == START:
             action = self._start(result, camera_ok)
+        elif kind in (BEGINNER, NORMAL):
+            action = self._mode(result, kind)
         else:
             return None
         action.source = getattr(result, "source", "Whisper")
@@ -82,6 +88,29 @@ class VoiceControl:
         self.launcher.stop()
         log.warning("音声「%s」→ ストップ:停止しました(遅れ %.2f 秒)。", result.text, result.latency_sec)
         return VoiceAction(STOP, result.text, True, "停止しました", self._clock())
+
+    def _mode(self, result, kind: str) -> VoiceAction:
+        beginner, label = kind == BEGINNER, KIND_LABELS[kind]
+        reason = ""
+        if beginner and self.controller.speed_learn is not None:
+            reason = "速度学習版は通常モードだけです"
+        elif not beginner:
+            reason = self._too_old(result)
+        if reason:
+            log.warning("音声「%s」→ %sへの切り替えは受け付けませんでした:%s", result.text, label, reason)
+            return VoiceAction(kind, result.text, False, reason, self._clock())
+        if self.controller.beginner == beginner:
+            detail = f"すでに{label}です"
+        else:
+            self.controller.set_beginner(beginner)
+            status = self.launcher.status()
+            if status.locked or status.feeder.speed not in (1, 2, 3):
+                detail = f"{label}にしました(ローラーは止まったままです)"
+            else:
+                detail = f"{label}にしました(" + (f"出力 {config.BEGINNER_ROLLER_PERCENT}%)" if beginner else
+                                                 f"強さ {config.DRIVE_SPEED}({config.SPEED_LABELS[config.DRIVE_SPEED]}))")
+        log.info("音声「%s」→ %s(遅れ %.2f 秒)。", result.text, detail, result.latency_sec)
+        return VoiceAction(kind, result.text, True, detail, self._clock())
 
     def _start(self, result, camera_ok: bool) -> VoiceAction:
         reason = self._start_refusal(result, camera_ok)
@@ -112,10 +141,17 @@ class VoiceControl:
         log.warning("音声「%s」→ スタート:%s(遅れ %.2f 秒)。", result.text, detail, result.latency_sec)
         return VoiceAction(START, result.text, True, detail, self._clock())
 
-    def _start_refusal(self, result, camera_ok: bool) -> str:
+    @staticmethod
+    def _too_old(result) -> str:
         if result.latency_sec > config.VOICE_START_MAX_LATENCY_SEC:
             return (f"話し終わってから {result.latency_sec:.1f} 秒たっていた"
                     f"(上限 {config.VOICE_START_MAX_LATENCY_SEC:.0f} 秒。古い指示で動き出さないように)")
+        return ""
+
+    def _start_refusal(self, result, camera_ok: bool) -> str:
+        reason = self._too_old(result)
+        if reason:
+            return reason
         status = self.launcher.status()
         self.observe(status)
         if not camera_ok:

@@ -29,7 +29,7 @@ from pathlib import Path
 import cv2
 
 from voice import llm, settings
-from voice.commands import NONE, START, STOP
+from voice.commands import BEGINNER, NONE, NORMAL, START, STOP
 from voice.pipeline import PROTOCOL_TCP, PROTOCOL_UDP, VoicePipeline
 from voice.records import ImuLog, ResultLog
 from voice.screen import CYAN, GRAY, GREEN, RED, WHITE, YELLOW, TextScreen
@@ -41,7 +41,7 @@ from voice.wav_io import read_wav
 log = logging.getLogger("voice.test")
 
 METER_MIN_DBFS, METER_MAX_DBFS = -80.0, 0.0
-COMMAND_COLORS = {START: GREEN, STOP: RED, NONE: WHITE}
+COMMAND_COLORS = {START: GREEN, STOP: RED, BEGINNER: GREEN, NORMAL: GREEN, NONE: WHITE}
 
 
 # ============================================================
@@ -86,7 +86,7 @@ def setup_logging(log_dir: Path, session: str):
 
 class Tally:
     def __init__(self):
-        self.counts = {START: 0, STOP: 0, NONE: 0}
+        self.counts = {START: 0, STOP: 0, BEGINNER: 0, NORMAL: 0, NONE: 0}
         self.dropped = 0
         self.latencies = []
 
@@ -172,7 +172,7 @@ def build_lines(status, history, tally, messages, args, csv_path, wav_note, gemi
     lines.append((("話しています…" if status.segment_active else "発話待ち")
                   + f"   短すぎて捨てた音:{status.segments_discarded} 件", GREEN if status.segment_active else GRAY))
     c = tally.counts
-    lines.append((f"集計:スタート {c[START]}  ストップ {c[STOP]}  コマンドなし {c[NONE]}"
+    lines.append((f"集計:スタート {c[START]}  ストップ {c[STOP]}  モード {c[BEGINNER] + c[NORMAL]}  コマンドなし {c[NONE]}"
                   f"  捨てた文 {tally.dropped}   {tally.latency_text()}", WHITE))
     lines.append(("", WHITE))
     lines.append(("認識した文(新しい順):時刻 判定[一致した言葉] 「文」 遅れ(無音待ち+文字起こし) 発話の長さ", GRAY))

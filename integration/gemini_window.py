@@ -64,7 +64,8 @@ LOG_OTHER_COLOR = (190, 190, 190)
 MAX_TEXT = 300         # 1 件の文はここまでで切る(長い返事でも描画が重くならないように)
 HEADER_HEIGHT = 156
 # Gemini が呼ぶ関数の名前を、選手に分かる言葉にする
-FUNCTION_WORDS = {"start_launcher": "発射を始める", "stop_launcher": "止める", "propose_menu": "メニューの提案"}
+FUNCTION_WORDS = {"start_launcher": "発射を始める", "stop_launcher": "止める", "propose_menu": "メニューの提案",
+                  "set_mode": "モードの切り替え"}
 KIND_WORDS = {"関数": "Gemini の指示", "関数の結果": "指示の結果"}     # 状態(色の帯)の高さ。その下が会話のログ
 
 _KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")   # Google の API キーの形

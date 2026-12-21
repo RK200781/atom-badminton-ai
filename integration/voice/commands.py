@@ -3,6 +3,7 @@
 
     ストップ:発話のどこかに STOP_WORDS が含まれていれば(安全のため緩く判定する)。両方あればストップを優先
     スタート:発話全体がほぼ START_WORDS だけのとき(記号・空白・「!」は無視。1〜2 回続けて言ったのも可)
+    初心者モード・通常モード:発話全体が、モードの名前(と「にして」などの語尾)だけのとき
     それ以外:コマンドなし
 
 表記ゆれは normalize() で吸収する(全角・半角、ひらがな→カタカナ、英字は小文字、記号と空白は除く、
@@ -21,11 +22,15 @@ from . import settings
 
 START = "start"
 STOP = "stop"
+BEGINNER = "beginner"     # 初心者モードにする
+NORMAL = "normal"         # 通常モードにする
+MODE_KINDS = (BEGINNER, NORMAL)
 NONE = "none"
 
-LABELS = {START: "スタート", STOP: "ストップ", NONE: "コマンドなし"}
+LABELS = {START: "スタート", STOP: "ストップ", BEGINNER: "初心者モード", NORMAL: "通常モード", NONE: "コマンドなし"}
 # 正解の欄に手で書いた言葉 → 判定。日本語・英語のどちらでもよい
 LABEL_ALIASES = {"スタート": START, "start": START, "ストップ": STOP, "stop": STOP,
+                 "初心者モード": BEGINNER, "beginner": BEGINNER, "通常モード": NORMAL, "normal": NORMAL,
                  "コマンドなし": NONE, "なし": NONE, "none": NONE, "-": NONE}
 
 METHOD_RULE = "ルール"
@@ -33,7 +38,7 @@ METHOD_RULE = "ルール"
 
 @dataclass(frozen=True)
 class CommandResult:
-    kind: str                  # START / STOP / NONE
+    kind: str                  # START / STOP / BEGINNER / NORMAL / NONE
     matched: str = ""          # 一致した言葉(設定の一覧に書いたとおりの表記)
     normalized: str = ""       # 判定に使った、正規化した文
     method: str = METHOD_RULE  # 判定の方法(今はルールだけ。将来 Gemini など)
@@ -77,8 +82,16 @@ def _start_rule(norm: str):
     return None
 
 
+def _mode_rule(norm: str):
+    for kind, words in ((BEGINNER, settings.BEGINNER_WORDS), (NORMAL, settings.NORMAL_WORDS)):
+        for word in words:
+            if any(norm == normalize(word + suffix) for suffix in settings.MODE_SUFFIXES):
+                return CommandResult(kind, matched=word, normalized=norm)
+    return None
+
+
 # 先にあるものが優先(ストップを先に調べる)
-RULES = [_stop_rule, _start_rule]
+RULES = [_stop_rule, _start_rule, _mode_rule]
 
 
 def classify(text: str) -> CommandResult:
@@ -92,7 +105,7 @@ def classify(text: str) -> CommandResult:
 
 
 def parse_label(text: str):
-    """正解の欄に書かれた言葉を START / STOP / NONE にする。空や読めないときは None。"""
+    """正解の欄に書かれた言葉を判定(START / STOP / BEGINNER / NORMAL / NONE)にする。空や読めないときは None。"""
     t = (text or "").strip()
     if not t:
         return None

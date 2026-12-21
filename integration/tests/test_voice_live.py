@@ -301,7 +301,7 @@ class GeminiLiveTest(unittest.TestCase):
     def test_config(self):
         c = build_live_config()
         names = [f["name"] for f in c["tools"][0]["function_declarations"]]
-        self.assertEqual(names, [TOOL_START, TOOL_STOP, TOOL_MENU, TOOL_SUMMARY, "accept_menu", "cancel_menu"])
+        self.assertEqual(names, [TOOL_START, TOOL_STOP, TOOL_MENU, TOOL_SUMMARY, "accept_menu", "cancel_menu", "set_mode"])
         self.assertEqual(c["response_modalities"], ["AUDIO"])
         self.assertIn("sliding_window", c["context_window_compression"])
         self.assertEqual(c["session_resumption"], {})
@@ -758,7 +758,7 @@ class VoiceAssistantTest(unittest.TestCase):
         self.assertEqual(a.take_notice_replies(), [])
 
     def test_prompt_tells_when_to_get_summary(self):
-        for name in (TOOL_SUMMARY, "accept_menu", "cancel_menu"):
+        for name in (TOOL_SUMMARY, "accept_menu", "cancel_menu", "set_mode"):
             self.assertIn(name, settings.GEMINI_LIVE_SYSTEM_PROMPT)
 
     def test_menu_accept_and_cancel_go_to_main_loop(self):
@@ -834,6 +834,45 @@ class VoiceAssistantTest(unittest.TestCase):
         self.assertFalse(cmd.dropped)
         a.report(cmd, SimpleNamespace(accepted=False, detail="カメラが使えないので、自動で狙えない"))
         self.assertEqual(self.live.results, [("c1", False, "カメラが使えないので、自動で狙えない")])
+
+    def test_mode_by_whisper_works_online_and_announces(self):
+        a = self.make()
+        self.connect(a)
+        self.pipeline.pending = [whisper("normal", "通常モード")]
+        [item] = a.poll()
+        self.assertEqual((item.command.command.kind, item.command.source), ("normal", SOURCE_WHISPER))
+        a.report(item.command, SimpleNamespace(accepted=False, detail="x"))
+        self.assertEqual(self.announcer.said, [])
+        a.report(item.command, SimpleNamespace(accepted=True, detail="x"))
+        self.assertEqual(self.announcer.said, [settings.ANNOUNCE_NORMAL])
+        self.player.sound_between = lambda t0, t1: True      # スピーカーの声をマイクが拾ったもの
+        self.pipeline.pending = [whisper("normal", "通常モード"), whisper(STOP)]
+        items = a.poll()
+        self.assertIsNone(items[0].command)
+        self.assertEqual(items[1].command.command.kind, STOP)
+
+    def mode_call(self, a, args):
+        self.event(TOOL, call=ToolCall("m1", "set_mode", "mode", self.now, 1, args))
+        return a.poll()
+
+    def test_mode_by_gemini(self):
+        a = self.make()
+        self.connect(a)
+        self.now = 50.0
+        self.assertEqual(self.mode_call(a, {"mode": "normal"}), [])      # 選手の声がない
+        self.assertIn("切り替えません", self.live.results[-1][2])
+        self.pipeline.voice_time = 49.5
+        self.event(HEARD, text="通常モードにして")
+        [item] = self.mode_call(a, {"mode": "normal"})
+        self.assertEqual((item.command.command.kind, item.command.source), ("normal", SOURCE_GEMINI))
+        a.report(item.command, SimpleNamespace(accepted=True, detail="通常モードにしました"))
+        self.assertEqual(self.live.results[-1], ("m1", True, "通常モードにしました"))
+        self.assertEqual(self.announcer.said, [])                        # Gemini が答えるので重ねて言わない
+        for args in (None, {"mode": "start"}):
+            self.assertEqual(self.mode_call(a, args), [])
+            self.assertFalse(self.live.results[-1][1])
+        a.send_notice("[システム通知] x", self.now)
+        self.assertEqual(self.mode_call(a, {"mode": "normal"}), [])      # 知らせをきっかけには切り替えない
 
     def start_call(self, a, voice_time, cid="s1", heard="始めて"):
         self.pipeline.voice_time = voice_time

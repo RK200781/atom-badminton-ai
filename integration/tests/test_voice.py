@@ -70,6 +70,13 @@ class CommandTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(classify(text).kind, STOP)
 
+    def test_mode_words(self):
+        for text, kind in (("初心者モード", "beginner"), ("初心者モードにして。", "beginner"), ("通常モード!", "normal"),
+                           ("通常モードに切り替えて", "normal"), ("ノーマルモードでお願いします", "normal"),
+                           ("初心者モードって何", NONE), ("初心者モードにしました。", NONE), ("初心者", NONE),
+                           ("モード", NONE), ("初心者モード、通常モード", NONE), ("初心者モードをやめて", STOP)):
+            self.assertEqual(classify(text).kind, kind, text)
+
     def test_unrelated(self):
         for text in ("", "。", "ナイス", "はい", "もう一本", "いいね", "ナイスショット", "こんにちは"):
             with self.subTest(text=text):

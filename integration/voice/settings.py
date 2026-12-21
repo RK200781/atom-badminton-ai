@@ -126,6 +126,11 @@ START_WORDS = ("スタート", "start")
 START_MAX_REPEAT = 2
 # ストップ:発話のどこかに含まれていればよい(安全のため緩く判定する)
 STOP_WORDS = ("ストップ", "止まれ", "とまれ", "止めて", "とめて", "停止", "やめて", "stop")
+# モードの切り替え:発話全体が「モードの名前」か「モードの名前 + 語尾」だけのとき(会話の中の言葉で切り替わらないように厳しく)
+BEGINNER_WORDS = ("初心者モード", "ビギナーモード")
+NORMAL_WORDS = ("通常モード", "ノーマルモード")
+MODE_SUFFIXES = ("", "にして", "にしてください", "に変えて", "に変えてください", "に変更", "に変更して", "に変更してください",
+                 "に切り替え", "に切り替えて", "に切り替えてください", "でお願い", "でお願いします", "にお願いします")
 
 # ============================================================
 # Gemini(キーの準備と voice_test.py --check-gemini。Gemini Live は下の「Gemini Live」)
@@ -152,6 +157,8 @@ GEMINI_LIVE_SYSTEM_PROMPT = (
     "日本語で、短く(1〜2文で)答えてください。"
     "選手が発射を始めてほしいと言ったら start_launcher を、止めてほしいと言ったら stop_launcher を呼んでください。"
     "止める指示は少しでもそう聞こえたらすぐに呼んでください。始める指示ははっきり言われたときだけ呼んでください。"
+    "選手がはっきり初心者モードか通常モードにしてほしいと言ったら set_mode を呼んでください。"
+    "どちらのモードか分からなければ、呼ばずに聞き返してください。「[システム通知]」をきっかけに呼ばないでください。"
     "関数の結果に受け付けなかった理由があれば、それを短く伝えてください。"
     "返事の中では「スタート」「ストップ」という言葉を使わず、「始めます」「止めました」のように言ってください"
     "(あなたの声をマイクが拾って、別の仕組みが命令と取り違えないようにするためです)。"
@@ -254,9 +261,12 @@ ANNOUNCE_LOST = "接続が切れました。声の操作だけ使えます。"
 ANNOUNCE_BACK = "接続が戻りました。"
 ANNOUNCE_NO_CONNECT = "ジェミニにつながりません。声の操作だけ使えます。"
 ANNOUNCE_USER = "次のかたに切り替えました。"       # 利用者の切り替え(U キー・「次の人へ」ボタン)。「方」は VOICEVOX が「ほう」と読むので、ひらがなで書く
+ANNOUNCE_BEGINNER = "初心者モードにしました。"      # 合図なしの声(Whisper)で切り替えたとき。Gemini に頼んだときは Gemini が答える
+ANNOUNCE_NORMAL = "通常モードにしました。"
 
 # VOICEVOX が使えないとき(起動していない・--no-voicevox)は、代わりに短い通知音を鳴らす(voice/player.py)
-ANNOUNCE_BEEPS = {ANNOUNCE_LOST: 2, ANNOUNCE_BACK: 1, ANNOUNCE_NO_CONNECT: 2, ANNOUNCE_USER: 3}     # 鳴らす回数
+ANNOUNCE_BEEPS = {ANNOUNCE_LOST: 2, ANNOUNCE_BACK: 1, ANNOUNCE_NO_CONNECT: 2, ANNOUNCE_USER: 3,
+                  ANNOUNCE_BEGINNER: 1, ANNOUNCE_NORMAL: 2}     # 鳴らす回数
 BEEP_FREQ_HZ = 880.0
 BEEP_SEC = 0.15
 BEEP_GAP_SEC = 0.12
