@@ -17,6 +17,8 @@
         ピークの後も遠ざかり続け、人から離れていかない                                     → swing_miss
         それ以外、点が足りない、外れた点を除くと足りない                                     → unknown
 
+カメラで unknown になった球は、打球音で決められることがある(impact_sound.py。当たったかどうかまで)。
+
 **根拠が足りないときは必ず unknown にする**(打てていないのに褒めると信用を失うため、hit は特に厳しく)。
 シャトルが映らなかったことだけを理由に swing_miss にしない。
 
@@ -98,6 +100,7 @@ class RallyResult:
     result: str
     reason: str
     evidence: RallyEvidence = field(default_factory=RallyEvidence)
+    provisional: bool = False       # 打球音の仮の基準で決めた(間違うことがある。アドバイスの数字には入れない)
 
     @property
     def label(self) -> str:
@@ -235,6 +238,7 @@ class RallyJudge:
         self.auto = {}              # shot_id → RallyResult
         self.human = {}             # shot_id → 結果(人の入力)
         self.last: Optional[RallyResult] = None
+        self.sound = None           # 打球音の判定(impact_sound.SoundJudge)。カメラで判定できない球を音で決める
         self.after_shot = 0         # この番号までの発射は、前の利用者のもの
 
     def reset_user(self, after_shot: int) -> None:
@@ -264,6 +268,8 @@ class RallyJudge:
             t0, t1 = m.fire_t, m.fire_t + config.SWING_MATCH_MAX_SEC + self.cfg.post_sec
             r = judge(m.shot_id, m.fire_t, m, self.shuttle_track(t0, t1), self.person_track(t0, t1), self.width,
                       next_fire_t=nxt, cfg=self.cfg)
+            if self.sound is not None:
+                r = self.sound.refine(r)
             if r.shot_id > self.after_shot:
                 self.auto[r.shot_id] = r
                 self.last = r
@@ -275,6 +281,8 @@ class RallyJudge:
         if result not in RESULTS:
             raise ValueError(result)
         self.human[shot_id] = result
+        if self.sound is not None:
+            self.sound.set_label(shot_id, result)
 
     def final(self, shot_id: int) -> Optional[str]:
         """人の入力があればそれ、なければ自動の判定。"""
@@ -282,6 +290,18 @@ class RallyJudge:
             return self.human[shot_id]
         r = self.auto.get(shot_id)
         return None if r is None else r.result
+
+    def trusted(self, shot_id: int) -> Optional[str]:
+        """final と同じ。ただし、打球音の仮の基準で決めた球は「判定できない」にする(アドバイスの材料用)。"""
+        r = self.auto.get(shot_id)
+        if shot_id not in self.human and r is not None and r.provisional:
+            return UNKNOWN
+        return self.final(shot_id)
+
+    def shot_at(self, t: float) -> Optional[int]:
+        """時刻 t の直前の発射(今の利用者のもの)。声で言った結果が、どの球のことか。"""
+        ids = [sid for sid, fire_t in self._fires if fire_t <= t]
+        return ids[-1] if ids and ids[-1] > self.after_shot else None
 
     def counts(self):
         ids = set(self.auto) | set(self.human)

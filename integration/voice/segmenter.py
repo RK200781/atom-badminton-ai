@@ -47,6 +47,7 @@ class SegmenterConfig:
     start_margin_db: float = settings.SEG_START_MARGIN_DB
     continue_margin_db: float = settings.SEG_CONTINUE_MARGIN_DB
     start_max_dbfs: float = settings.SEG_START_MAX_DBFS
+    continue_max_dbfs: float = settings.SEG_CONTINUE_MAX_DBFS
 
 
 @dataclass
@@ -144,6 +145,10 @@ class Segmenter:
         self.noise_floor_dbfs = floor
         self.start_dbfs = max(c.start_dbfs, min(c.start_max_dbfs, floor + c.start_margin_db))
         self.continue_dbfs = min(self.start_dbfs, max(c.continue_dbfs, floor + c.continue_margin_db))
+        if len(self._levels) == self._levels.maxlen and self.continue_dbfs < floor + c.continue_margin_db:
+            # 周りの音が大きすぎて、始まりのしきい値の上限に届いている。そのままでは、静かになったと一度も判定されないので、
+            # 「まだ話している」だけを周りの音より上げる。窓いっぱいに音がたまるまでは待つ(話し声を周りの音と取り違えないように)
+            self.continue_dbfs = max(self.start_dbfs, min(c.continue_max_dbfs, floor + c.continue_margin_db))
 
     def _feed_frame(self, frame, recv_time, stick_ms):
         level = dbfs(frame)

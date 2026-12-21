@@ -11,7 +11,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import form_report as fr  # noqa: E402
-from form import (ELBOW, LEFT_KNEE, RIGHT_KNEE, SHOULDER, FormFrame, FormRecord, FormTracker,  # noqa: E402
+from form import (ELBOW, LEFT_KNEE, RIGHT_KNEE, SHOULDER, FormFrame, FormRecord, FormTracker, overview,  # noqa: E402
                   angle_at, compare, joint_angles, summarize_swing)
 from practice_log import SOURCE_AUTO, SOURCE_HUMAN, PracticeLog, read_form_csv  # noqa: E402
 from swing import SwingEvent, SwingMatch  # noqa: E402
@@ -169,6 +169,57 @@ class RecordAndReportTest(unittest.TestCase):
             self.assertIn("測れたスイング 3 回", fr.session_line("s1", recs))
             self.assertEqual(fr.main(["--practice-dir", str(d)]), 0)
             self.assertEqual(fr.main(["--practice-dir", str(d / "none")]), 1)
+
+
+class OverviewTest(unittest.TestCase):
+    """アドバイスの材料:打てたかどうかを使わず、本人の中での変化と、振るたびの違いを出す。"""
+
+    def swings(self, elbows, t0=0.0, step=7.0):
+        return [(t0 + i * step, {ELBOW: float(e)}) for i, e in enumerate(elbows)]
+
+    def test_too_few(self):
+        o = overview(self.swings([120, 121, 122, 123]))
+        self.assertFalse(o.ready)
+        self.assertEqual((o.swings, o.findings), (4, []))
+
+    def test_steady_has_no_findings(self):
+        o = overview(self.swings([120, 122, 121, 119, 120, 121, 120, 122, 121, 120]))
+        self.assertTrue(o.ready)
+        self.assertEqual(o.findings, [])
+
+    def test_change_from_previous_bout(self):
+        o = overview(self.swings([140, 142, 141, 139, 140]) + self.swings([120, 121, 119, 120, 122], t0=100.0))
+        [(what, hint)] = o.findings
+        self.assertIn("前の練習のときより曲がっている", what)
+        self.assertIn("前でとらえて", hint)
+        self.assertIn("肘=120度", o.facts[0])           # 数字は最後の練習のもの
+
+    def test_change_within_one_bout(self):
+        o = overview(self.swings([120, 121, 119, 120, 122, 140, 142, 141, 139, 140]))
+        self.assertIn("始めのころより伸びている", o.findings[0][0])
+
+    def test_spread(self):
+        o = overview(self.swings([90, 150, 100, 145, 95, 140]))
+        self.assertIn("振るたびに違う", o.findings[0][0])
+
+    def test_both_knees_are_one_finding(self):
+        a = [(i * 7.0, {LEFT_KNEE: v, RIGHT_KNEE: v}) for i, v in enumerate([130.0, 165.0] * 4)]
+        self.assertEqual(len(overview(a).findings), 1)
+
+    def test_angles_missing_is_not_steady(self):
+        a = [(i * 7.0, {ELBOW: 120.0} if i % 2 else {LEFT_KNEE: 150.0}) for i in range(6)]
+        self.assertFalse(overview(a).ready)
+
+    def test_tracker_uses_only_swings_of_shots_without_results(self):
+        t = FormTracker(lambda a, b: [FormFrame((a + b) / 2, {ELBOW: 120.0})] * 3, 0.3, 0.3, 0.3, 3)
+        for i in range(8):
+            sw = SwingEvent(i * 7.0, i * 7.0 + 0.1, i * 7.0 + 0.2, 1500.0, 6.0, False, 0, 10)
+            t.add_swing(sw)
+            t.poll(i * 7.0 + 2.0)
+            if i < 6:                                   # 残りの 2 回は素振り
+                t.add_match(SimpleNamespace(shot_id=i + 1, swing=sw))
+        self.assertEqual(t.overview().swings, 6)
+        self.assertTrue(t.overview().ready)
 
 
 class ScreenTest(unittest.TestCase):

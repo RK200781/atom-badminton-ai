@@ -222,6 +222,23 @@ class SegmenterTest(unittest.TestCase):
         fixed = self.feed_in_chunks(Segmenter(SegmenterConfig(adaptive=False)), speech)
         self.assertTrue(fixed[0].forced)
 
+    def test_noise_as_loud_as_start_cap_still_ends(self):
+        """2026-12-21 の会場:周りの音が -25dBFS。続きのしきい値がそれより低く、全部 15 秒で区切られていた。"""
+        rng = np.random.default_rng(0)
+        seg = Segmenter(SegmenterConfig())
+        noise = lambda sec: rng.normal(0, 32768 * 10 ** (-25 / 20), int(sec * 16000))            # noqa: E731
+        voice = noise(1.0) + 12000 * np.sin(np.arange(16000) / 5)
+        x = np.concatenate([noise(12.0), voice, noise(6.0), voice, noise(3.0)]).clip(-32768, 32767).astype(np.int16)
+        out = []
+        for k in range(len(x) // 320):
+            out += [(u, k * 0.02) for u in seg.feed(x[k * 320:(k + 1) * 320], k * 0.02)]
+        out = [o for o in out if o[1] > 12.5]               # 始めの 10 秒(周りの音を測っている間)の分は除く
+        self.assertEqual(len(out), 2)
+        for (u, at), end in zip(out, (13.0, 20.0)):
+            self.assertFalse(u.forced)
+            self.assertLess(at - end, 1.2)                  # 話し終わって約 1 秒で区切れる
+            self.assertLess(u.speech_sec, 2.5)
+
     def test_quiet_room_keeps_fixed_thresholds(self):
         seg = Segmenter()
         self.feed_in_chunks(seg, self.noise(3.0, amplitude=20))        # 約 -64dBFS

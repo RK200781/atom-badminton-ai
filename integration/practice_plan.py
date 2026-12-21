@@ -10,7 +10,7 @@
     「それでお願い」→ Gemini が accept_menu を呼ぶ(N キーと同じ)。提案を選ぶ(MenuRunner を作る)。
                    **始めるのは、今ある F キー・M キー・声の「スタート」だけ**
     「メニューをやめて」→ Gemini が cancel_menu を呼ぶ(B キーと同じ)
-    E キー / メニューが終わった → 集計の数字を知らせ、2 文以内のアドバイスを話してもらう(文字起こしを画面と記録に)
+    E キー / メニューが終わった → 集計の数字とフォームの気づきを知らせ、3 文以内のアドバイスを話してもらう(文字起こしを画面と記録に)
                    Gemini が使えなければ、決まった形の一言を画面に出す
     選手が声でアドバイスを頼む → Gemini が get_practice_summary を呼ぶ → 集計の数字を関数の結果として返す
                    (E キーと同じ数字。返事の文字起こしを画面と記録に)
@@ -172,7 +172,7 @@ class MenuPlanner:
     def request_advice(self, now: float) -> None:
         s = self.summary_fn()
         if s.shots and self._gemini_ok(now):
-            text = notice(f"練習の終わり。{s.notice_body()}。この数字だけを根拠に、2 文以内でアドバイスしてください。")
+            text = notice(f"練習の終わり。{s.advice_request()}")
             if self.assistant.send_notice(text, now, tag=TAG_ADVICE):
                 self.note = "Gemini にアドバイスを頼みました"
                 self.record("アドバイス", "Gemini に頼んだ(集計の数字を送った)")
@@ -198,7 +198,7 @@ class MenuPlanner:
                 self.record("メニュー", "声で頼まれた(集計の数字を Gemini に渡した)")
             return
         if s.shots:
-            detail = f"{s.notice_body()}。この数字だけを根拠に、2 文以内でアドバイスしてください。"
+            detail = s.advice_request()
         else:
             detail = "まだ発射していないので、集計の数字はありません。練習してから聞いてもらうよう伝えてください。"
         if self.assistant.answer_tool(call, True, detail, tag=TAG_ADVICE):

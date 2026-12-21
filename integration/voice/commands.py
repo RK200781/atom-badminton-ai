@@ -90,6 +90,15 @@ def _mode_rule(norm: str):
     return None
 
 
+def rally_label(text: str) -> str:
+    """「当たり」「空振り」「見送り」だけの発話なら、打ち返せたかの結果("hit" など)。それ以外は ""。2 回続けて言ってもよい。"""
+    norm = normalize(text)
+    for result, words in settings.RALLY_WORDS.items():
+        if norm and any(norm in (normalize(w), normalize(w) * 2) for w in words):
+            return result
+    return ""
+
+
 # 先にあるものが優先(ストップを先に調べる)
 RULES = [_stop_rule, _start_rule, _mode_rule]
 

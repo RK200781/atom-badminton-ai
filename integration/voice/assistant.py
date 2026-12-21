@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import settings
-from .commands import BEGINNER, LABELS, MODE_KINDS, START, STOP, CommandResult, count_ptt_keywords, strip_ptt_keywords
+from .commands import BEGINNER, LABELS, MODE_KINDS, START, STOP, CommandResult, count_ptt_keywords, rally_label, strip_ptt_keywords
 from .link import FALLBACK, MODE_LABELS, ONLINE, LinkMonitor
 from .live import (ACTIVE, CONNECTED, DISCONNECTED, HEARD, IDLE, INTERRUPTED, MENU_TOOL_KINDS, REPLY, TOOL, TURN_DONE,
                    LiveStatus)
@@ -67,6 +67,8 @@ class VoiceCommand:
 class VoiceItem:
     whisper: object = None      # VoiceResult(Whisper の結果。記録用)
     command: VoiceCommand = None
+    rally: str = ""             # 声で言った、打ち返せたかの正解("hit" / "swing_miss" / "no_swing")
+    said_t: float = None        # その言葉を話し始めた時刻
     note: str = ""              # 指示にしなかった理由など(画面用)
     menu_call: object = None    # 段階6:Gemini の propose_menu / accept_menu / cancel_menu(ToolCall)。answer_tool で返す
     summary_call: object = None  # 段階6:Gemini の get_practice_summary(ToolCall)。集計を answer_tool で返す
@@ -470,6 +472,10 @@ class VoiceAssistant:
             else:
                 self.monitor.on_user_speech(u.speech_end_time - u.speech_sec, u.speech_end_time, r.text)
         kind = r.command.kind
+        label = rally_label(r.text) if self._ptt_open_t is None else ""     # Gemini に話しかけている途中は数えない
+        # 長い発話(静かにならずに続いた)では、どの球のことか分からないので付けない
+        if label and r.utterance.speech_sec <= settings.RALLY_MAX_SEC and not self._speaker_overlaps(r.utterance):
+            item.rally, item.said_t = label, r.utterance.speech_end_time - r.utterance.speech_sec
         if kind == STOP:
             item.command = VoiceCommand(command=r.command, text=r.text, latency_sec=r.latency_sec,
                                         source=SOURCE_WHISPER)
@@ -483,9 +489,7 @@ class VoiceAssistant:
                                             source=SOURCE_WHISPER)
         elif kind in MODE_KINDS:
             # Gemini につながっていても、合図なしで効く(どちらのモードかを言うので、Gemini と重なっても同じ結果になる)
-            u, m = r.utterance, settings.PTT_ECHO_MARGIN_SEC
-            between = getattr(self.player, "sound_between", None)
-            if between is not None and between(u.speech_end_time - u.speech_sec - m, u.speech_end_time + m):
+            if self._speaker_overlaps(r.utterance):
                 item.note = "スピーカーの声と重なっていたので、切り替えません(もう一度言ってください)"
                 self.last_note = f"Whisper「{r.text}」: {item.note}"
                 log.info("Whisper「%s」:%s。", r.text, item.note)
@@ -493,6 +497,15 @@ class VoiceAssistant:
                 item.command = VoiceCommand(command=r.command, text=r.text, latency_sec=r.latency_sec,
                                             source=SOURCE_WHISPER)
         return item
+
+    def _speaker_overlaps(self, u) -> bool:
+        """その発話の間、スピーカーが鳴っていたか(スピーカーの声をマイクが拾ったものかもしれない)。"""
+        between, m = getattr(self.player, "sound_between", None), settings.PTT_ECHO_MARGIN_SEC
+        return between is not None and bool(between(u.speech_end_time - u.speech_sec - m, u.speech_end_time + m))
+
+    def beep(self, count: int) -> None:
+        if self.player is not None:
+            self.player.beep(count)
 
     # ---- トランシーバー式 ----
 

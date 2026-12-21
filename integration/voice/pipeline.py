@@ -101,6 +101,7 @@ class VoicePipeline:
         self._lost_in_utterance = 0     # 区切り中の発話の間に、連番の抜けを無音で埋めた数
         self._noise_logged_t = None     # 周りの音を最後にログに出した時刻
         self._audio_listener = audio_listener
+        self.sound_listener = None      # sound_listener(samples, 受け取った時刻, StickS3 の時刻 ms):打球音の判定に渡す
         self._last_voice_time = None    # 最後に声(区切りの音量以上)があった音を受け取った時刻(monotonic)
         self._results: "queue.Queue[VoiceResult]" = queue.Queue()
         self._imu_lock = threading.Lock()
@@ -177,6 +178,12 @@ class VoicePipeline:
                 self._audio_listener(samples)
             except Exception as e:     # 送る側の不具合で、Whisper の受信を止めない
                 log.warning("音声を渡す先でエラー: %s", e)
+        if self.sound_listener is not None:
+            try:
+                self.sound_listener(samples, recv_time, stick_ms)
+            except Exception as e:
+                log.warning("打球音の判定に音を渡せませんでした(使うのをやめます): %s", e)
+                self.sound_listener = None
         with self._seg_lock:
             utterances = self.segmenter.feed(samples, recv_time, stick_ms)
             loud = self.segmenter.last_loud_time

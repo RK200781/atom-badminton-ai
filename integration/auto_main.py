@@ -33,7 +33,7 @@
              ふだんは声で「それでお願い」
     B        メニューをやめる。ふだんは声で「メニューをやめて」
              (P/N/B は Gemini Live が使えないときなどの予備。画面の操作の説明には出さない)
-    E        練習のまとめ:集計の数字から、2 文以内のアドバイス(Gemini Live。使えなければ決まった形の一言)
+    E        練習のまとめ:集計の数字とフォームから、3 文以内のアドバイス(Gemini Live。使えなければ決まった形の一言)
     T        ラケット(StickS3)を RACKET1 → RACKET2 → … → RACKET10 → RACKET1 の順に切り替える(画面の上の「ラケット切り替え」ボタンを押しても同じ。
              押すまでは、先に届いた方を使う。押した後は、選んだ方だけを使う)
     U        利用者の切り替え(4 秒以内に 2 回押す。画面の上の「次の人へ」ボタンでも同じ):自動狙い・自動発射を切り、
@@ -81,6 +81,7 @@ from practice_log import SOURCE_AUTO, SOURCE_HUMAN, PracticeLog
 from rally_result import HIT, NO_SWING, RESULT_LABELS, SWING_MISS, UNKNOWN, RallyJudge
 from coach import Coach
 from form import FormTracker
+from impact_sound import SoundJudge, SoundRing, load_examples
 from menu import menu_arcs_allowed
 from practice_plan import MenuPlanner
 from summary import summarize
@@ -376,13 +377,17 @@ def make_summary_fn(controller, get_rally, swing_dps, get_form, is_current=lambd
         results = {}
         if rally is not None:
             for sid, _ in shots:
-                r = rally.final(sid)
+                r = rally.trusted(sid)
                 if r is not None:
                     results[sid] = r
         notes = []
         if form is not None and rally is not None:
             notes = [c.text for c in form.compare(rally.final) if c.ready]
-        return summarize(shots, results, list(swing_dps), notes)
+        s = summarize(shots, results, list(swing_dps), notes, form.overview() if form is not None else None)
+        if rally is not None:
+            said = [rally.final(sid) for sid, _ in shots]
+            s.estimate = (said.count(HIT), said.count(SWING_MISS))
+        return s
     return build
 
 
@@ -604,7 +609,7 @@ def rally_screen_line(judge):
         return ("打ち返し: 使っていません", GRAY)
     c = judge.counts()
     total = (f"打ち返し {c[HIT]}・空振り {c[SWING_MISS]}・振らず {c[NO_SWING]}・不明 {c[UNKNOWN]}"
-             "  [J 打ち返した / K 空振り / L 振らなかった]")
+             "  [J・声「当たり」/ K・「空振り」/ L・「見送り」]")
     sid = judge.latest_shot()
     if sid is None:
         return (f"打ち返し: まだ発射していません  {total}", GRAY)
@@ -627,12 +632,29 @@ def handle_rally_key(judge, key: int, plog=None) -> bool:
     if sid is None:
         log.warning("まだ発射していないので、打ち返せたかは入力できません。")
         return True
-    judge.set_human(sid, result)
-    log.info("#%d: 打ち返せたか =「%s」(人の入力。自動の判定より優先)", sid, RESULT_LABELS[result])
-    if plog is not None:
-        plog.rally(sid, result, SOURCE_HUMAN, "キーで入力")
-        plog.event("打ち返し判定", sid, f"人: {RESULT_LABELS[result]}")
+    set_rally_result(judge, sid, result, "キーで入力", plog)
     return True
+
+
+def set_rally_result(judge, sid: int, result: str, how: str, plog=None) -> None:
+    """人の正解を付ける(J/K/L キー、または声)。"""
+    judge.set_human(sid, result)
+    log.info("#%d: 打ち返せたか =「%s」(人の入力:%s。自動の判定より優先)", sid, RESULT_LABELS[result], how)
+    if plog is not None:
+        plog.rally(sid, result, SOURCE_HUMAN, how)
+        plog.event("打ち返し判定", sid, f"人: {RESULT_LABELS[result]}({how})")
+
+
+def handle_rally_voice(judge, item, voice, plog=None) -> None:
+    """声の「当たり」「空振り」「見送り」:言い始めたときの直前の発射に付ける。付いたら短い音(当たり 1 回・ほか 2 回)。"""
+    if judge is None or not item.rally:
+        return
+    sid = judge.shot_at(item.said_t)
+    if sid is None:
+        log.info("「%s」と聞こえましたが、その前に発射がないので付けません。", item.whisper.text)
+        return
+    set_rally_result(judge, sid, item.rally, f"声「{item.whisper.text}」", plog)
+    voice.beep(1 if item.rally == HIT else 2)
 
 
 class EventFanout:
@@ -916,6 +938,8 @@ def parse_args(argv=None):
                         help="利き腕(フォームの肘・肩の角度に使う)")
     parser.add_argument("--no-coach", action="store_true",
                         help="Gemini Live からの声かけ(結果・補充の知らせ)を使わない(会話は残る)")
+    parser.add_argument("--no-sound", action="store_true",
+                        help="打球音の判定を使わない(スイングの前後約 1 秒の音も残さない)")
     parser.add_argument("--no-rally", action="store_true", help="打ち返せたかの判定(自動と J/K/L キー)を使わない")
     parser.add_argument("--no-practice-log", action="store_true",
                         help="練習の記録(IMU と出来事。practice_logs/)を書かない")
@@ -1001,6 +1025,13 @@ def main(argv=None) -> int:
                 if not args.no_swing:
                     swing_mon = SwingMonitor(imu_sync.buffer)
                     events.add(swing_mon.on_event)
+                    if rally is not None and not args.no_sound:
+                        ring = SoundRing()
+                        rally.sound = SoundJudge(ring, plog.dir if plog is not None else None,
+                                                 load_examples(args.practice_dir))
+                        voice.pipeline.sound_listener = ring.feed
+                        log.info("打球音: %s。スイングの前後約 1 秒の音を、この PC にだけ残します(--no-sound で切る)。",
+                                 rally.sound.check.describe())
                 if not args.no_coach and voice.uses_gemini:
                     coach = Coach()
                     events.add(lambda kind, shot_id, text, t: coach.on_fire(t) if kind == "発射" else None)
@@ -1027,6 +1058,7 @@ def main(argv=None) -> int:
                     if item.whisper is not None:
                         voice_log.write(item.whisper)
                         last_voice_result = item.whisper
+                        handle_rally_voice(rally, item, voice, plog)
                     if item.menu_call is not None:
                         handle_menu_call(planner, controller, voice, item.menu_call, time.monotonic())
                     if item.summary_call is not None:
@@ -1082,6 +1114,10 @@ def main(argv=None) -> int:
                     imu_sync.status(time.monotonic()) if imu_sync is not None else None))
                 screen.voice_lines.append(swing_screen_line(swing_mon, time.monotonic()))
                 screen.voice_lines.append(rally_screen_line(rally))
+                if rally is not None and rally.sound is not None:
+                    screen.voice_lines.append((rally.sound.screen_text(),
+                                               GRAY if rally.sound.error else GREEN if rally.sound.check.usable else
+                                               YELLOW if not rally.sound.check.enough else GRAY))
                 screen.voice_lines.append(coach_screen_line(coach))
                 screen.voice_lines.append(form_screen_line(form, rally))
             if planner is not None:

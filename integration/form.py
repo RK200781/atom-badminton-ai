@@ -3,6 +3,7 @@
 
     angles = joint_angles(world_landmarks, hand="right")     # {"肘": 152.3, "肩": 95.1, "左膝": 160.2, "右膝": 171.0}
     summary = summarize_swing(peak_t, frames)                 # FormSummary(角度ごとに、ピークに一番近い値・最大・最小・フレーム数)
+    overview(swings)                                          # アドバイスの材料:本人の中での変化と、振るたびの違い(判定は使わない)
     compare(records)                                          # 打ち返した・空振りの中央値と件数。件数が少なければ比較しない
 
 角度は MediaPipe の pose_world_landmarks(3 次元、メートル)から出す。**カメラ 1 台なので、奥行き方向は誤差が大きい(目安)。**
@@ -13,7 +14,7 @@
 import math
 import statistics
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import config
 
@@ -162,6 +163,91 @@ def compare(records: Sequence[FormRecord], min_count: int = config.FORM_COMPARE_
     return out
 
 
+# ---- アドバイスの材料(打てたかどうかの判定は使わない) ----
+
+# (大きくなった, 小さくなった, 振るたびに違う) それぞれの (様子, 次に試すこと)
+_HINTS = {
+    "肘": (("打つときの肘が、{base}より伸びている", "その振り方を続けて、打ちやすいか確かめる"),
+           ("打つときの肘が、{base}より曲がっている", "シャトルを体の少し前でとらえて、肘を伸ばしていく"),
+           ("打つときの肘の曲げ具合が、振るたびに違う", "毎回同じ構えに戻ってから振る")),
+    "肩": (("打つときの腕が、{base}より上がっている", "その高さを続けて、打ちやすいか確かめる"),
+           ("打つときの腕が、{base}より下がっている", "早めにラケットを上げて待つ"),
+           ("打つときの腕の上がり方が、振るたびに違う", "ラケットを同じ高さに構えて待つ")),
+    "膝": (("打つときの膝が、{base}より伸びている", "膝を軽く曲げて構える"),
+           ("打つときの膝が、{base}より曲がっている", "その構えを続けて、動きやすいか確かめる"),
+           ("打つときの膝の曲げ具合が、振るたびに違う", "打つ前に、膝を軽く曲げた同じ構えに戻る")),
+}
+
+
+@dataclass
+class FormOverview:
+    swings: int = 0                                     # 使ったスイングの数(発射に結び付いて、角度が測れたもの)
+    facts: List[str] = field(default_factory=list)      # 角度ごとの中央値と幅
+    findings: List[Tuple[str, str]] = field(default_factory=list)   # (気づき, 次に試すこと)。目立つ順
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.facts)     # 十分な回数を測れた角度が 1 つもなければ、フォームの話はしない
+
+
+def last_bout(times: Sequence[float], gap: float = config.FORM_BOUT_GAP_SEC) -> int:
+    """時刻(古い順)の、最後のまとまり(間が gap 秒より空かない)が始まる位置。"""
+    start = 0
+    for i in range(1, len(times)):
+        if times[i] - times[i - 1] > gap:
+            start = i
+    return start
+
+
+def _spread(vals: Sequence[float]) -> Tuple[float, float]:
+    q = statistics.quantiles(vals, n=4)
+    return q[0], q[2]
+
+
+def overview(swings: Sequence[Tuple[float, Dict[str, float]]], max_findings: int = 3) -> FormOverview:
+    """[(ピークの時刻, 角度ごとの値)] から、本人の中での変化と、振るたびの違いを出す。
+
+    「正しい角度」とは比べない(カメラ 1 台で誤差が大きく、誰にでも同じ指摘になるため)。最後の練習を、その前の練習と比べる。
+    どちらかの回数が足りなければ、全体の前半と後半を比べる。差は、振るたびの違いから見て偶然ではなさそうなものだけ。
+    """
+    n = config.FORM_ADVICE_MIN
+    swings = sorted((s for s in swings if s[1]), key=lambda s: s[0])
+    out = FormOverview(len(swings))
+    if len(swings) < n:
+        return out
+    cut = last_bout([t for t, _ in swings])
+    if cut >= n and len(swings) - cut >= n:
+        before, now, base = swings[:cut], swings[cut:], "前の練習のとき"
+    elif len(swings) >= 2 * n:
+        half = len(swings) // 2
+        before, now, base = swings[:half], swings[half:], "始めのころ"
+    else:
+        before, now, base = [], swings, ""
+    found = {}          # 部位(左右の膝は 1 つ)と種類ごとに、一番目立つもの → (目立ち方, 気づき, 試すこと)
+    for name in ANGLES:
+        part = "膝" if name in (LEFT_KNEE, RIGHT_KNEE) else name
+        new = [a[name] for _, a in now if name in a]
+        old = [a[name] for _, a in before if name in a]
+        if len(new) < n:
+            continue
+        lo, hi = _spread(new)
+        med = statistics.median(new)
+        out.facts.append(f"{name}={med:.0f}度({lo:.0f}〜{hi:.0f})")
+        cands = [("違い", (hi - lo) / config.FORM_SPREAD_DEG[part], _HINTS[part][2])]
+        if len(old) >= n:
+            lo0, hi0 = _spread(old)
+            diff = med - statistics.median(old)
+            noise = 1.4 * math.sqrt((hi - lo) ** 2 / len(new) + (hi0 - lo0) ** 2 / len(old))
+            if abs(diff) >= noise:
+                cands.append(("変化", abs(diff) / config.FORM_CHANGE_DEG[part], _HINTS[part][0 if diff > 0 else 1]))
+        for kind, score, (what, hint) in cands:
+            if score >= 1.0 and score > found.get((part, kind), (0.0,))[0]:
+                found[(part, kind)] = (score, what.format(base=base), hint)
+    top = sorted(found.values(), key=lambda f: -f[0])[:max_findings]
+    out.findings = [(what, hint) for _, what, hint in top]
+    return out
+
+
 class FormTracker:
     """自動版から使う:スイングを受け取り、ピークの後少し待ってから、カメラの骨格の角度でまとめる。
 
@@ -224,6 +310,10 @@ class FormTracker:
 
     def shot_of(self, summary: FormSummary) -> Optional[int]:
         return self._shot_by_peak.get(summary.peak_t)
+
+    def overview(self) -> FormOverview:
+        """アドバイスの材料。発射に結び付いたスイングだけを使う(素振り・構え直しを混ぜない)。打てたかは問わない。"""
+        return overview([(t, r.at_peak) for t, r in self._records.items() if r.shot_id is not None])
 
     def compare(self, result_of) -> List[AngleCompare]:
         """result_of(shot_id) → 段階3の結果(人の入力が優先)。"""

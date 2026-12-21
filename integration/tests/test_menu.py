@@ -13,6 +13,7 @@ import config  # noqa: E402
 from menu import (DONE, RESTING, SOURCE_GEMINI, SOURCE_RULE, MenuRunner, menu_arcs_allowed,  # noqa: E402
                   rule_menu, validate_menu)
 from practice_plan import TAG_ADVICE, MenuPlanner  # noqa: E402
+from form import FormOverview  # noqa: E402
 from summary import PracticeSummary, rule_advice, summarize  # noqa: E402
 from voice.commands import NONE, classify  # noqa: E402
 from voice.live import TOOL_MENU, TOOL_MENU_ACCEPT, TOOL_MENU_CANCEL, TOOL_SUMMARY, ToolCall  # noqa: E402
@@ -115,6 +116,23 @@ class SummaryTest(unittest.TestCase):
         self.assertIsNone(s.success_rate())
         self.assertIn("判定できた球が少ない", rule_advice(s))
         self.assertEqual(rule_menu(s).note, "ふつう")
+
+    def test_advice_does_not_read_unknown_as_no_miss(self):
+        """2026-12-21:11 球すべて判定できずなのに「空振りがなく、しっかり振れていますね」と言われた。"""
+        shots = [(i, ballistics.ARC_LOW) for i in range(1, 12)]
+        s = summarize(shots, {}, form=FormOverview(11, ["肘=120度(110〜130)"], [("肘が違う", "同じ構えに戻る")]))
+        text = s.advice_request()
+        self.assertNotIn("空振り=", text)
+        self.assertIn("打ち返せたかどうか=不明", text)
+        self.assertIn("話題にしない", text)
+        self.assertIn("肘が違う", text)                    # 打てたかが分からなくても、フォームは話せる
+        self.assertIn("気づきを 1 つ選び", text)
+        self.assertIn("同じ構えに戻る", rule_advice(s))
+        self.assertEqual(classify(text).kind, NONE)
+        s = summarize(shots, {i: "hit" for i in range(1, 9)})
+        self.assertIn("結果の分かった球=8", s.advice_request())
+        self.assertNotIn("話題にしない", s.advice_request())
+        self.assertIn("材料がない", s.advice_request())     # フォームを測っていない
 
     def test_rule_advice(self):
         s = summarize([(i, ballistics.ARC_LOW if i <= 5 else ballistics.ARC_HIGH) for i in range(1, 11)],
@@ -296,7 +314,7 @@ class PlannerTest(unittest.TestCase):
         p.request_advice(0.0)
         text, tag, reply = a.notices[-1]
         self.assertEqual(tag, TAG_ADVICE)
-        self.assertIn("2 文以内", text)
+        self.assertIn("3 文以内", text)
         self.assertIn("練習の集計", text)
         a.replies = [(TAG_ADVICE, "よく振れていました。次はロブも試しましょう。")]
         out = p.poll(5.0)
@@ -314,7 +332,7 @@ class PlannerTest(unittest.TestCase):
         accepted, detail = a.answers[-1]
         self.assertTrue(accepted)
         self.assertIn("練習の集計 発射=4", detail)
-        self.assertIn("2 文以内", detail)
+        self.assertIn("3 文以内", detail)
         self.assertEqual(a.answer_tags[-1], TAG_ADVICE)          # 返事をアドバイスとして画面に出す
         self.assertEqual(a.notices, [])                          # 知らせは送らない(関数の結果で返す)
         a.replies = [(TAG_ADVICE, "振らない球が多いので、まず振ってみましょう。")]

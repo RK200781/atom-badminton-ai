@@ -101,9 +101,9 @@ FUNCTION_DECLARATIONS = [
                     "properties": {"sets": {"type": "ARRAY", "items": _MENU_SET_SCHEMA}},
                     "required": ["sets"]}},
     {"name": TOOL_SUMMARY,
-     "description": "今の練習の集計の数字(発射の数・打ち返し・空振り・成功率など)を受け取る。"
-                    "選手がアドバイスや練習の様子を聞いたとき(purpose=advice)、練習メニューを頼んだとき(purpose=menu)に呼ぶ。"
-                    "返ってきた数字だけを根拠に答える。",
+     "description": "今の練習の集計(発射の数、分かっていれば打ち返しの数、フォームの気づき)を受け取る。"
+                    "選手がアドバイス・フォーム・練習の様子を聞いたとき(purpose=advice)、練習メニューを頼んだとき(purpose=menu)に呼ぶ。"
+                    "返ってきた材料だけを根拠に答える。",
      "parameters": {"type": "OBJECT",
                     "properties": {"purpose": {"type": "STRING", "enum": ["advice", "menu"],
                                                "description": "advice=アドバイス・練習の様子、menu=練習メニューを作る"}}}},
