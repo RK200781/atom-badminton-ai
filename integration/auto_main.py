@@ -7,6 +7,8 @@
     python auto_main.py --mock              偽物のモーターと Arduino +カメラ
     python auto_main.py --camera-file X.mp4 カメラの代わりに動画ファイルを使う
     python auto_main.py --no-record         録画しない
+    python auto_main.py --no-camera         カメラを使わず、手動で撃つ(別のカメラアプリで撮影するとき)。2 キーで初心者モードの
+                                            ドライブ(出力 30%・上下の角度)にし、左右は A/D、発射は 1。自動狙い・自動発射は使えない
     python auto_main.py --no-voice          音声を使わない(既定では StickS3 のマイクの声でも操作する。Gemini Live と会話。安全策は Whisper)
     python auto_main.py --reset-windows     画面を、覚えた位置ではなく最初の位置・大きさで開く
     python auto_main.py --speed-learn       速度学習版:ドライブの角度のまま強さ 1〜3 を順に撃って、
@@ -34,6 +36,8 @@
     E        練習のまとめ:集計の数字から、2 文以内のアドバイス(Gemini Live。使えなければ決まった形の一言)
     T        ラケット(StickS3)を RACKET1 → RACKET2 → … → RACKET10 → RACKET1 の順に切り替える(画面の上の「ラケット切り替え」ボタンを押しても同じ。
              押すまでは、先に届いた方を使う。押した後は、選んだ方だけを使う)
+    U        利用者の切り替え(4 秒以内に 2 回押す。画面の上の「次の人へ」ボタンでも同じ):自動狙い・自動発射を切り、
+             前の人の集計・連続・フォームの比較・メニュー・Gemini との会話を消す。保存した記録と、狙いの学習は消さない
     J/K/L    直前の発射を打ち返せたか:打ち返した / 空振り / 振らなかった(自動の判定より優先。段階3)
 W/A/S/D を押すと自動狙いは切れる(手で合わせたいとき)。スペース(停止)で自動狙い・自動発射とも切れる。
 
@@ -81,6 +85,7 @@ from menu import menu_arcs_allowed
 from practice_plan import MenuPlanner
 from summary import summarize
 from swing import SwingMonitor
+from user_reset import UserReset
 from session_video import SessionVideo
 from shots import MODE_LABELS, ShotLog
 from speed_learn import SpeedLearnPlan
@@ -130,6 +135,7 @@ class AutoScreen(manual.Screen):
     BAR = 88                        # 上の帯(ラケットのボタン、Gemini に送っているか)の高さ
     HEIGHT = 1060 - BAR             # 帯の下の文字の部分(帯と合わせて 1060)
     RACKET_BUTTON = (16, 8, 236, 40)    # 「ラケット切り替え」ボタン(x0, y0, x1, y1。帯の中の位置 = 画面の位置)
+    USER_BUTTON = (736, 8, 944, 40)     # 「次の人へ」(利用者の切り替え)ボタン
     GEMINI_BADGE = (16, 48, 944, 80)    # Gemini に声を送っているかの表示
 
     def __init__(self):
@@ -141,12 +147,19 @@ class AutoScreen(manual.Screen):
         self.racket_enabled = False     # 切り替えられるか(UDP で受信しているとき)
         self.racket_clicked = False     # ボタンが押された(メインのループで処理して False に戻す)
         self.gemini_text, self.gemini_state = "Gemini: 使っていません", GEMINI_OFF
+        self.user_number = 1
+        self.user_armed = False         # 1 回押されて、確認を待っている
+        self.user_clicked = False
+        self.user_after_shot = 0        # この番号までの発射は前の人のもの(画面に出さない)
 
     def on_mouse(self, event, x, y, flags=0, param=None) -> None:
-        """cv2.setMouseCallback 用。ボタンの中で左クリックされたら racket_clicked を立てる。"""
+        """cv2.setMouseCallback 用。ボタンの中で左クリックされたら racket_clicked・user_clicked を立てる。"""
         x0, y0, x1, y1 = self.RACKET_BUTTON
         if event == cv2.EVENT_LBUTTONDOWN and x0 <= x <= x1 and y0 <= y <= y1:
             self.racket_clicked = True
+        x0, y0, x1, y1 = self.USER_BUTTON
+        if event == cv2.EVENT_LBUTTONDOWN and x0 <= x <= x1 and y0 <= y <= y1:
+            self.user_clicked = True
 
     def render(self, status, camera, messages, mock):
         body = super().render(status, camera, messages, mock)
@@ -159,10 +172,16 @@ class AutoScreen(manual.Screen):
         g0, h0, g1, h1 = self.GEMINI_BADGE
         fill, gemini_color = GEMINI_BADGE_COLORS[self.gemini_state]
         cv2.rectangle(bar, (g0, h0), (g1, h1), fill, -1)
+        a0, b0, a1, b1 = self.USER_BUTTON
+        cv2.rectangle(bar, (a0, b0), (a1, b1), (40, 40, 200) if self.user_armed else (90, 70, 40), -1)
+        cv2.rectangle(bar, (a0, b0), (a1, b1), WHITE, 1)
+        user_label = "もう一度押す" if self.user_armed else f"次の人へ (U) {self.user_number}人目"
         if self._font is None:
             cv2.putText(bar, "RACKET (T)", (x0 + 10, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 1)
             cv2.putText(bar, self.racket_text.encode("ascii", "replace").decode(), (x1 + 16, y1 - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, state_color, 1)
+            cv2.putText(bar, "PRESS AGAIN" if self.user_armed else f"NEXT USER (U) #{self.user_number}",
+                        (a0 + 10, b1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, WHITE, 1)
             cv2.putText(bar, self.gemini_text.encode("ascii", "replace").decode(), (g0 + 10, h1 - 10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, gemini_color, 1)
         else:
@@ -171,6 +190,7 @@ class AutoScreen(manual.Screen):
             draw = ImageDraw.Draw(pil)
             draw.text((x0 + 12, y0 + 5), label, font=self._font, fill=color)
             draw.text((x1 + 16, y0 + 5), self.racket_text, font=self._font, fill=state_color)
+            draw.text((a0 + 12, b0 + 5), user_label, font=self._font, fill=WHITE)
             draw.text((g0 + 12, h0 + 5), self.gemini_text, font=self._font, fill=gemini_color)
             bar = np.asarray(pil)
         return np.vstack([bar, body])
@@ -189,7 +209,7 @@ class AutoScreen(manual.Screen):
             ("J/K/L:打ち返した/空振り/振らなかった  E:練習のまとめ", GRAY),
             ("メニュー:声で「メニューを作って」→「それでお願い」で選ぶ →「スタート」で始める(「メニューをやめて」でやめる)",
              GRAY),
-            ("T:ラケット切り替え(RACKET1〜10 を順に。上のボタンでも)", GRAY),
+            ("T:ラケット切り替え(RACKET1〜10 を順に)  U を 2 回:利用者の切り替え(どちらも上のボタンでも)", GRAY),
         ]
 
     def _build_lines(self, s, mock):
@@ -239,6 +259,8 @@ class AutoScreen(manual.Screen):
         lines.append((f"  学習: {a.model_text}", GRAY))
         lines.append((f"  録画: {a.video_name or 'していません'}", GRAY))
         for shot in reversed(a.recent_shots):
+            if shot.shot_id <= self.user_after_shot:
+                continue
             if shot.shot_id in a.judging_ids:
                 result, color = "(受け手の動きを見て判定中…)", GRAY
             else:
@@ -345,11 +367,12 @@ def step_coach(coach, assistant, controller, launcher_status, now: float, plog=N
 MENU_KEYS = ("p", "n", "b", "e")
 
 
-def make_summary_fn(controller, get_rally, swing_dps, get_form):
-    """練習の集計(数字だけ)を作る関数。rally・form はあとで None になることがあるので、関数で受け取る。"""
+def make_summary_fn(controller, get_rally, swing_dps, get_form, is_current=lambda shot_id: True):
+    """練習の集計(数字だけ)を作る関数。rally・form はあとで None になることがあるので、関数で受け取る。
+    is_current(発射番号) が False の発射(前の利用者のもの)は数えない。"""
     def build():
         rally, form = get_rally(), get_form()
-        shots = [(s.shot_id, s.arc) for s in controller.shot_log.session_shots()]
+        shots = [(s.shot_id, s.arc) for s in controller.shot_log.session_shots() if is_current(s.shot_id)]
         results = {}
         if rally is not None:
             for sid, _ in shots:
@@ -361,6 +384,54 @@ def make_summary_fn(controller, get_rally, swing_dps, get_form):
             notes = [c.text for c in form.compare(rally.final) if c.ready]
         return summarize(shots, results, list(swing_dps), notes)
     return build
+
+
+def handle_user_key(user, key: int, clicked: bool, now: float) -> bool:
+    """U キーかボタンが、続けて 2 回押されたら True(利用者を切り替える)。"""
+    if not clicked and (key < 0 or key == 255 or chr(key & 0xFF).lower() != config.USER_KEY):
+        return False
+    if user.press(now):
+        return True
+    log.info("利用者を切り替えるには、%.0f 秒以内にもう一度押してください。", user.confirm_sec)
+    return False
+
+
+def switch_user(user, controller, now: float, rally=None, coach=None, form=None, planner=None, swing_mon=None,
+                swing_dps=None, voice=None, plog=None) -> None:
+    """次の人にする。**最初に自動狙い・自動発射を切る**(前の人が離れ、次の人が入る間に撃たないように)。
+
+    消すのは画面・集計・会話だけ。保存した記録と、発射機の狙いの学習・モード・ラケットの選択はそのまま。
+    1 つの部品で失敗しても、残りは消す。
+    """
+    controller.disable("利用者を切り替えたため")
+    controller.menu_interval_sec = None
+    shots = controller.shot_log.session_shots()
+    user.begin(shots[-1].shot_id if shots else 0)
+    if swing_dps is not None:
+        swing_dps.clear()
+    if swing_mon is not None:
+        swing_mon.linker.last_swing = swing_mon.linker.last_match = None
+    for name, part, reset in (("打ち返しの判定", rally, lambda: rally.reset_user(user.after_shot)),
+                              ("声かけ", coach, lambda: coach.reset_user()),
+                              ("フォーム", form, lambda: form.reset_user(now)),
+                              ("メニュー", planner, lambda: planner.reset_user()),
+                              ("会話", voice, lambda: voice.new_conversation(f"利用者が {user.number} 人目に変わった"))):
+        if part is None:
+            continue
+        try:
+            reset()
+        except Exception as e:
+            log.error("%sを新しい利用者用に消せませんでした(%s: %s)。", name, type(e).__name__, e)
+    if voice is not None:
+        try:
+            from voice import settings as voice_settings
+            voice.announce(voice_settings.ANNOUNCE_USER)    # 会話を消した後に言う(先に言うと、一緒に消える)
+        except Exception as e:
+            log.error("利用者の切り替えを声で知らせられませんでした(%s: %s)。", type(e).__name__, e)
+    text = f"{user.number} 人目(#{user.after_shot + 1} から)"
+    log.info("利用者を切り替えました:%s。自動狙い・自動発射はオフです。保存した記録は消していません。", text)
+    if plog is not None:
+        plog.event("利用者の切り替え", None, text)
 
 
 RACKET_KEY = "t"
@@ -737,6 +808,8 @@ def handle_auto_key(controller: AutoController, launcher, key: int):
     if ch in ("2", "3", "4") and getattr(controller, "beginner", False) is True:
         # 初心者モード:強さは変えず、初心者モードの出力で回す(停止の後なら、これで発射できる状態に戻る)
         controller.beginner_roller(f"{ch} キー。初心者モードなので強さは変えません(変えるには G で通常モード)")
+        if controller.manual_only is True:
+            controller.beginner_pitch()      # カメラなし:自動狙いの代わりに、上下だけ合わせる
         return None
     if ch == "m":
         controller.toggle_aim()
@@ -808,6 +881,9 @@ def parse_args(argv=None):
     parser.add_argument("--mock-can-fail-after", type=float, default=None, metavar="SEC")
     parser.add_argument("--camera-file", type=Path, default=None, metavar="VIDEO",
                         help="カメラの代わりに動画ファイルを使う")
+    parser.add_argument("--no-camera", action="store_true",
+                        help="カメラを使わず、手動で撃つ(録画・自動狙い・自動発射なし。2 キーで初心者モードのドライブ、"
+                             "A/D で左右、1 で発射)")
     parser.add_argument("--no-record", action="store_true", help="録画しない")
     parser.add_argument("--reset-windows", action="store_true",
                         help="画面を、覚えた位置・大きさではなく最初の位置・大きさで開く(別のディスプレイを外したときなど)")
@@ -848,14 +924,16 @@ def parse_args(argv=None):
     parser.add_argument("--shots-dir", type=Path, default=config.SHOTS_DIR,
                         help=f"発射の記録と録画のフォルダ(学習はここの shots_*.csv すべてから)。既定: {config.SHOTS_DIR}")
     args = parser.parse_args(argv)
-    args.no_camera = False   # 自動版はカメラが前提
+    if args.no_camera and (args.speed_learn or args.camera_file):
+        parser.error("--no-camera は --speed-learn・--camera-file と一緒に使えません")
     return args
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
     recent = manual.setup_logging()
-    manual.start_yolo_preload()   # YOLO の準備は遅いので、最初に別のスレッドで始める
+    if not args.no_camera:
+        manual.start_yolo_preload()   # YOLO の準備は遅いので、最初に別のスレッドで始める
     log.info("自動版を起動します(%s)。", "MOCK" if args.mock else
              f"実機 CAN={args.can_interface} {config.can_channel_for(args.can_interface, args.can_channel)} "
              f"Arduino={args.serial_port}")
@@ -863,10 +941,11 @@ def main(argv=None) -> int:
     # 複数の PC で同じ秒に起動しても重ならないよう、日時に乱数 4 桁を付ける
     session = f"{datetime.datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(2)}"
     shot_log = ShotLog(args.shots_dir, session)
-    video = None if args.no_record else SessionVideo(args.shots_dir, session)
+    video = None if args.no_record or args.no_camera else SessionVideo(args.shots_dir, session)
     launcher = manual.build_launcher(args)
     plan = SpeedLearnPlan(args.speed_learn) if args.speed_learn else None
     controller = AutoController(launcher, shot_log, video=video, speed_learn=plan, beginner=start_in_beginner(args))
+    controller.manual_only = args.no_camera
     log.info("%sで起動しました。G キーで切り替えます%s。", MODE_LABELS[controller.mode],
              "(速度学習版は通常モードだけ)" if plan is not None else "")
     if plan is not None:
@@ -879,6 +958,7 @@ def main(argv=None) -> int:
         events.add(plog.event)
     imu_sync = swing_mon = rally = coach = form = planner = None
     swing_dps = collections.deque(maxlen=500)
+    user = UserReset()
     console = ConsoleInput()
     voice = voice_log = gemini_log = None
     voice_control = VoiceControl(launcher, controller)
@@ -890,7 +970,11 @@ def main(argv=None) -> int:
     exit_code = 0
     try:
         try:
-            camera_worker = manual.build_camera(args, on_raw_frame=video.write if video is not None else None)
+            if args.no_camera:
+                camera_note = "使わない(--no-camera。2:ドライブで回す、A/D:左右、1:発射)"
+                log.info("カメラなしで起動します。録画・自動狙い・自動発射は使えません。")
+            else:
+                camera_worker = manual.build_camera(args, on_raw_frame=video.write if video is not None else None)
         except Exception as e:
             if not isinstance(e, CameraError):
                 e = f"{type(e).__name__}: {e}"
@@ -922,7 +1006,7 @@ def main(argv=None) -> int:
                     events.add(lambda kind, shot_id, text, t: coach.on_fire(t) if kind == "発射" else None)
         if not args.no_menu:
             planner = MenuPlanner(voice if voice is not None and voice.uses_gemini else None,
-                                  make_summary_fn(controller, lambda: rally, swing_dps, lambda: form),
+                                  make_summary_fn(controller, lambda: rally, swing_dps, lambda: form, user.is_current),
                                   menu_arcs_for(controller),
                                   record=(lambda k, t: plog.event(k, None, t)) if plog is not None else None)
         console.start()
@@ -982,7 +1066,7 @@ def main(argv=None) -> int:
                             for m in matches:
                                 form.add_match(m)
                         for m in matches:
-                            if m.swing is not None:
+                            if m.swing is not None and user.is_current(m.shot_id):
                                 swing_dps.append(m.swing.peak_gyro_dps)
                             log.info("%s", m.describe())
                             if rally is not None:
@@ -1025,7 +1109,7 @@ def main(argv=None) -> int:
                 try:
                     for r in rally.poll(time.monotonic()):
                         log.info("打ち返せたか(自動): %s。%s", r.describe(), r.evidence.describe())
-                        if coach is not None:
+                        if coach is not None and user.is_current(r.shot_id):
                             coach.on_rally(r.result, time.monotonic())
                         if plog is not None:
                             plog.rally(r.shot_id, r.result, SOURCE_AUTO, r.reason, r.evidence)
@@ -1034,6 +1118,8 @@ def main(argv=None) -> int:
                     log.error("打ち返せたかの判定でエラー(%s: %s)。判定をやめます。", type(e).__name__, e)
                     rally = None
             screen.racket_text, screen.racket_enabled = racket_screen_state(voice)
+            screen.user_number, screen.user_after_shot = user.number, user.after_shot
+            screen.user_armed = user.armed(time.monotonic())
             screen.gemini_text, screen.gemini_state = gemini_screen_state(
                 voice.status() if voice is not None else None)
             cv2.imshow(config.WINDOW_NAME, screen.render(launcher.status(), camera_status, recent.items(), args.mock))
@@ -1054,6 +1140,12 @@ def main(argv=None) -> int:
                 except Exception as e:      # 声かけの不具合で、発射機の操作・会話を止めない
                     log.error("声かけでエラー(%s: %s)。声かけをやめます。", type(e).__name__, e)
                     coach = None
+            clicked, screen.user_clicked = screen.user_clicked, False
+            if handle_user_key(user, key, clicked, time.monotonic()):
+                switch_user(user, controller, time.monotonic(), rally, coach, form, planner, swing_mon, swing_dps,
+                            voice, plog)
+                last_voice_result = None
+                voice_control.history.clear()
             clicked, screen.racket_clicked = screen.racket_clicked, False
             if handle_racket_key(voice, key, clicked) and not clicked:
                 continue

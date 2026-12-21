@@ -253,9 +253,10 @@ VOICEVOX_TIMEOUT_SEC = 5.0
 ANNOUNCE_LOST = "接続が切れました。声の操作だけ使えます。"
 ANNOUNCE_BACK = "接続が戻りました。"
 ANNOUNCE_NO_CONNECT = "ジェミニにつながりません。声の操作だけ使えます。"
+ANNOUNCE_USER = "次のかたに切り替えました。"       # 利用者の切り替え(U キー・「次の人へ」ボタン)。「方」は VOICEVOX が「ほう」と読むので、ひらがなで書く
 
 # VOICEVOX が使えないとき(起動していない・--no-voicevox)は、代わりに短い通知音を鳴らす(voice/player.py)
-ANNOUNCE_BEEPS = {ANNOUNCE_LOST: 2, ANNOUNCE_BACK: 1, ANNOUNCE_NO_CONNECT: 2}     # 鳴らす回数
+ANNOUNCE_BEEPS = {ANNOUNCE_LOST: 2, ANNOUNCE_BACK: 1, ANNOUNCE_NO_CONNECT: 2, ANNOUNCE_USER: 3}     # 鳴らす回数
 BEEP_FREQ_HZ = 880.0
 BEEP_SEC = 0.15
 BEEP_GAP_SEC = 0.12

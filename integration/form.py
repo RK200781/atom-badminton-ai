@@ -177,6 +177,14 @@ class FormTracker:
         self._records: Dict[float, FormRecord] = {}  # スイングのピークの時刻 → 記録
         self.summaries: Dict[float, FormSummary] = {}
         self.last: Optional[FormSummary] = None
+        self._user_since = float("-inf")             # これより前のスイングは、前の利用者のもの
+
+    def reset_user(self, now: float) -> None:
+        """利用者が変わった:比較の材料を消す。まとめ待ちの前の人のスイングは、記録には出すが比較に入れない。"""
+        self._user_since = now
+        self._records.clear()
+        self.summaries.clear()
+        self.last = None
 
     def add_swing(self, swing) -> None:
         self._pending.append(swing.peak_t)
@@ -202,6 +210,9 @@ class FormTracker:
                 continue
             s = summarize_swing(peak, self._frames_between(peak - self.pre_sec, peak + self.post_sec),
                                 self.pre_sec, self.post_sec, self.min_frames)
+            if peak <= self._user_since:
+                done.append(s)
+                continue
             self.summaries[peak] = s
             self.last = s
             if s.angles:

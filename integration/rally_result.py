@@ -235,6 +235,14 @@ class RallyJudge:
         self.auto = {}              # shot_id → RallyResult
         self.human = {}             # shot_id → 結果(人の入力)
         self.last: Optional[RallyResult] = None
+        self.after_shot = 0         # この番号までの発射は、前の利用者のもの
+
+    def reset_user(self, after_shot: int) -> None:
+        """利用者が変わった:after_shot 番までの判定を数えない。判定待ちの前の人の球は、記録のために判定だけはする。"""
+        self.after_shot = after_shot
+        self.auto.clear()
+        self.human.clear()
+        self.last = None
 
     def on_event(self, kind, shot_id, text, t) -> None:
         if kind == "発射" and shot_id is not None:
@@ -256,8 +264,9 @@ class RallyJudge:
             t0, t1 = m.fire_t, m.fire_t + config.SWING_MATCH_MAX_SEC + self.cfg.post_sec
             r = judge(m.shot_id, m.fire_t, m, self.shuttle_track(t0, t1), self.person_track(t0, t1), self.width,
                       next_fire_t=nxt, cfg=self.cfg)
-            self.auto[r.shot_id] = r
-            self.last = r
+            if r.shot_id > self.after_shot:
+                self.auto[r.shot_id] = r
+                self.last = r
             out.append(r)
         self._waiting = rest
         return out
@@ -282,4 +291,6 @@ class RallyJudge:
         return out
 
     def latest_shot(self) -> Optional[int]:
-        return self._fires[-1][0] if self._fires else None
+        if not self._fires or self._fires[-1][0] <= self.after_shot:
+            return None
+        return self._fires[-1][0]

@@ -305,6 +305,64 @@ def labeled_shot(**kw):
     return Shot(**values)
 
 
+class NoCameraTest(unittest.TestCase):
+    def test_manual_beginner_drive(self):
+        rig = Rig(self)
+        rig.ctl.manual_only = True
+        rig.launcher.motors.target = [4.0, -10.0]
+        rig.key("2")
+        rig.run(4.0, person=None)
+        self.assertEqual(rig.launcher.motors.target, [4.0, config.BEGINNER_PITCH_DEG])   # 左右はそのまま
+        self.assertEqual(rig.feeder.snapshot().percent, config.BEGINNER_ROLLER_PERCENT)
+        self.assertEqual(rig.ser.fires(), 0)                 # 勝手には撃たない
+        rig.key("d")
+        self.assertGreater(rig.launcher.motors.target[0], 4.0)
+        rig.key("1")
+        self.assertEqual(rig.ser.fires(), 1)
+        self.assertEqual(rig.log.get(None).mode, MODE_BEGINNER)
+
+    def test_auto_is_refused(self):
+        rig = Rig(self)
+        rig.ctl.manual_only = True
+        rig.key("m")
+        rig.key("f")
+        rig.ctl.enable_auto("テスト")
+        self.assertFalse(rig.ctl.aim_enabled or rig.ctl.fire_enabled)
+
+    def test_with_camera_pitch_is_not_touched(self):
+        rig = Rig(self)
+        rig.launcher.motors.target = [4.0, -10.0]
+        rig.key("2")
+        self.assertEqual(rig.launcher.motors.target, [4.0, -10.0])
+
+
+class FireIntervalTest(unittest.TestCase):
+    def fire_times(self, beginner, menu=None):
+        rig = Rig(self, beginner=beginner)
+        rig.ctl.menu_interval_sec = menu
+        times = []
+        rig.ctl.on_event = lambda kind, sid, text, t: times.append(t) if kind == "発射" else None
+        rig.key("m")
+        rig.key("f")
+        rig.run(45.0)
+        return [b - a for a, b in zip(times, times[1:])]
+
+    def test_beginner_interval_is_constant(self):
+        gaps = self.fire_times(True)
+        self.assertGreaterEqual(len(gaps), 4)
+        for g in gaps:
+            self.assertAlmostEqual(g, config.BEGINNER_FIRE_INTERVAL_SEC, delta=0.2)
+
+    def test_short_menu_does_not_shorten_beginner(self):
+        for g in self.fire_times(True, menu=config.AUTO_FIRE_INTERVAL_SEC):
+            self.assertAlmostEqual(g, config.BEGINNER_FIRE_INTERVAL_SEC, delta=0.2)
+
+    def test_normal_mode_unchanged(self):
+        gaps = self.fire_times(False)
+        self.assertTrue(gaps)
+        self.assertAlmostEqual(min(gaps), config.AUTO_FIRE_INTERVAL_SEC, delta=0.2)
+
+
 class RecordTest(unittest.TestCase):
     def test_beginner_shot_is_recorded_with_percent_and_mode(self):
         rig = Rig(self)

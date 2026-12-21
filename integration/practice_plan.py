@@ -160,6 +160,13 @@ class MenuPlanner:
         self._waiting_since = None
         self.note = "メニューをやめました"
 
+    def reset_user(self) -> None:
+        """利用者が変わった:メニュー・提案・アドバイスを消す。"""
+        self.runner = self.proposal = self.advice = None
+        self._waiting_since = None
+        self._last_material = ""
+        self.note = ""
+
     # ---- 練習後のアドバイス ----
 
     def request_advice(self, now: float) -> None:

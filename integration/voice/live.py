@@ -221,6 +221,7 @@ class GeminiLive:
         self._connection = 0
         self._audio_q = None
         self._handle = None         # 続きの番号(session resumption)
+        self._forget = False        # 今の接続を切ったら、続きの番号も捨てる(new_conversation)
         self._stopping = False
         self._status = LiveStatus(state=STATE_STOPPED if cfg.has_key else STATE_NO_KEY, model=cfg.live_model)
         self._turn_replied = False
@@ -262,6 +263,23 @@ class GeminiLive:
             loop.call_soon_threadsafe(drop)
         except RuntimeError:
             pass
+
+    def new_conversation(self, reason: str) -> None:
+        """今までの会話を引き継がずに、新しくつなぎ直す(利用者が変わったとき)。予定どおりの切断として扱う。"""
+        def forget():
+            self._handle = None
+            if self._drop_ev is not None and not self._drop_ev.is_set():
+                self._forget = True
+                self._drop_reason = reason
+                self._drop_ev.set()
+        loop = self._loop
+        if loop is None:
+            self._handle = None
+            return
+        try:
+            loop.call_soon_threadsafe(forget)
+        except RuntimeError:
+            self._handle = None
 
     @property
     def connected(self) -> bool:
@@ -499,6 +517,7 @@ class GeminiLive:
         """1 回つないで、切れるまで送受信する。(予定どおりか, 理由) を返す。つながらなければ例外。"""
         self._status_connections_changed = False
         self._idle_drop = False
+        self._forget = False
         self._drop_ev = asyncio.Event()
         self._drop_reason = ""
         cm = self._connect(self.cfg, build_live_config(self._handle, ptt=self.ptt))
@@ -528,6 +547,9 @@ class GeminiLive:
             for t in pending:
                 t.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
+            if self._forget:
+                self._handle = None     # 切る間に届いた、前の会話の続きの番号も使わない
+                return True, self._drop_reason
             if self._drop_ev.is_set():
                 return False, self._drop_reason or "切断"
             if self._idle_drop:

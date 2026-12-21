@@ -186,7 +186,8 @@ class VoiceAssistant:
             self.live.start()
             self.monitor.start(self._clock())
             if self.announcer is not None:
-                self.announcer.prepare([settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT])
+                self.announcer.prepare([settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT,
+                                        settings.ANNOUNCE_USER])
 
     def stop(self) -> None:
         if self.live is not None:
@@ -255,6 +256,28 @@ class VoiceAssistant:
             self.live.send_tool_result(cmd.call, False, "その指示は使えません")
         else:
             self.live.send_tool_result(cmd.call, action.accepted, action.detail)
+
+    def new_conversation(self, reason: str) -> None:
+        """前の人との会話を消し、Gemini Live を新しい会話でつなぎ直す(利用者が変わったとき)。"""
+        self._ptt_reset(reason)
+        if self.uses_gemini:
+            self.live.new_conversation(reason)
+        if self.player is not None:
+            self.player.clear()
+        self.monitor.forget_speech()
+        self._notice_active = self._notice_replied = False
+        self._notice_tag = self._tool_tag = ""
+        self._notice_replies = []
+        self._heard = self._reply = ""
+        self._reply_keywords = 0
+        self.last_heard = self.last_reply = self.last_note = ""
+        self.recent_log.clear()
+        self._log("利用者", f"{reason}。会話を新しく始めます")
+
+    def announce(self, text: str) -> None:
+        """VOICEVOX で知らせる(待たない。使えなければ通知音。スピーカーを使っていなければ何もしない)。"""
+        if self.announcer is not None:
+            self.announcer.say(text)
 
     # ---- 装置からの知らせ(段階4) ----
 

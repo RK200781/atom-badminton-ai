@@ -133,6 +133,10 @@ class LinkMonitor:
         self._pending = _Pending(speech_start, speech_end, text)
         self._check(self._pending)
 
+    def forget_speech(self) -> None:
+        """返事を待つのをやめる(利用者が変わって、会話を新しくするとき)。"""
+        self._pending = None
+
     # ---- 毎周期 ----
 
     def tick(self, now: float):

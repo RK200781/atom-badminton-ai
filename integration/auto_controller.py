@@ -110,6 +110,7 @@ class AutoController:
         # 初心者モード:弾道はドライブだけ、ローラーは BEGINNER_ROLLER_PERCENT、pitch は BEGINNER_PITCH_DEG。
         # 速度学習版は通常モードだけ(強さ 1〜3 の速さを集めるため)
         self.beginner = False
+        self.manual_only = False    # カメラなし(--no-camera):人が見えないので、自動狙い・自動発射は使わせない
         if beginner and speed_learn is not None:
             log.warning("速度学習版は通常モードで動きます(初心者モードにはしません)。")
         elif beginner:
@@ -126,7 +127,14 @@ class AutoController:
 
     # ---- モードの切り替え ----------------------------------------------------------
 
+    def _refuse_auto(self) -> bool:
+        if self.manual_only:
+            log.warning("カメラなし(--no-camera)なので、自動狙い・自動発射は使えません(A/D で左右、1 で発射)。")
+        return self.manual_only
+
     def toggle_aim(self) -> None:
+        if self._refuse_auto():
+            return
         self.aim_enabled = not self.aim_enabled
         if self.aim_enabled:
             self.speed_pending = True   # 強さも自動で決める(ローラーが止まっていれば、人を見つけたら回し始める)
@@ -138,6 +146,8 @@ class AutoController:
         self._notify("自動狙い", None, "オン" if self.aim_enabled else "オフ")
 
     def toggle_fire(self) -> None:
+        if self._refuse_auto():
+            return
         if not self.fire_enabled and not self.aim_enabled:
             log.warning("自動発射は、自動狙い(M キー)をオンにしてから使えます。")
             return
@@ -192,6 +202,12 @@ class AutoController:
         self.launcher.set_speed(config.BEGINNER_FEEDER_SPEED, percent=config.BEGINNER_ROLLER_PERCENT)
         log.info("ローラーを初心者モードの出力 %d%% にします(%s)。", config.BEGINNER_ROLLER_PERCENT, why)
 
+    def beginner_pitch(self) -> None:
+        """上下だけを初心者モードのドライブの角度にする(左右の目標はそのまま)。カメラなしで手動で撃つとき用。"""
+        self.launcher.aim(self.launcher.status().motors.target_yaw, config.BEGINNER_PITCH_DEG)
+        log.info("上下の向きを初心者モードのドライブ(%+.1f°)にします。左右は A/D で合わせてください。",
+                 config.BEGINNER_PITCH_DEG)
+
     def toggle_arc(self) -> None:
         """弾道を 低い(ドライブ)⇔ 高い(ロブ)で切り替える。自動狙いがオンなら、すぐに狙い直す。"""
         if self.speed_learn is not None:
@@ -220,14 +236,18 @@ class AutoController:
         return True
 
     def fire_interval_sec(self) -> float:
-        """自動発射の間隔。練習メニューの間隔が長ければそちら(AUTO_FIRE_INTERVAL_SEC より短くはならない)。"""
-        return max(config.AUTO_FIRE_INTERVAL_SEC, self.menu_interval_sec or 0.0)
+        """自動発射の間隔。練習メニューの間隔が長ければそちら(AUTO_FIRE_INTERVAL_SEC より短くはならない)。
+        初心者モードは BEGINNER_FIRE_INTERVAL_SEC(間隔をそろえるため長め)。"""
+        base = config.BEGINNER_FIRE_INTERVAL_SEC if self.beginner else 0.0
+        return max(config.AUTO_FIRE_INTERVAL_SEC, base, self.menu_interval_sec or 0.0)
 
     def enable_auto(self, why: str, pick_speed: bool = False) -> None:
         """自動狙いと自動発射をオンにする(M と F を押したのと同じ)。音声の「スタート」から使う。
 
         pick_speed=True なら、人を見つけたときに、立ち位置に届く強さを自動で決めて設定する。
         """
+        if self._refuse_auto():
+            return
         if not (self.aim_enabled and self.fire_enabled):
             self.aim_enabled = self.fire_enabled = True
             log.info("自動狙い・自動発射をオンにしました(%s)。", why)

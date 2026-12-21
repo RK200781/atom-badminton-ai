@@ -182,13 +182,13 @@ class LinkMonitorTest(unittest.TestCase):
 class AnnouncementTextTest(unittest.TestCase):
     def test_announcements_are_not_commands(self):
         # スピーカーの知らせをラケットのマイクが拾っても、Whisper が命令と取り違えないこと
-        for text in (settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT):
+        for text in settings.ANNOUNCE_BEEPS:
             self.assertEqual(classify(text).kind, NONE, text)
             self.assertNotIn("スタート", text)
             self.assertNotIn("ストップ", text)
 
     def test_every_announcement_has_beeps(self):
-        for text in (settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT):
+        for text in (settings.ANNOUNCE_LOST, settings.ANNOUNCE_BACK, settings.ANNOUNCE_NO_CONNECT, settings.ANNOUNCE_USER):
             self.assertGreaterEqual(settings.ANNOUNCE_BEEPS[text], 1)
         self.assertNotEqual(settings.ANNOUNCE_BEEPS[settings.ANNOUNCE_LOST],
                             settings.ANNOUNCE_BEEPS[settings.ANNOUNCE_BACK])   # 切れた・戻ったを音で区別できる
@@ -427,6 +427,20 @@ class GeminiLiveTest(unittest.TestCase):
         self.assertEqual(ev.text, "返事が来ない")
         self.wait_event(live, CONNECTED)
         self.assertEqual(len(self.connect.sessions), 2)
+
+    def test_new_conversation_drops_handle(self):
+        live = self.make()
+        self.wait_event(live, CONNECTED)
+        self.connect.sessions[0].inbox.put(
+            msg(session_resumption_update=SimpleNamespace(resumable=True, new_handle="OLD")))
+        end = time.monotonic() + 3
+        while live._handle != "OLD" and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(live._handle, "OLD")
+        live.new_conversation("切り替え")
+        self.assertTrue(self.wait_event(live, DISCONNECTED).planned)    # 「接続が切れました」と言わない
+        self.wait_event(live, CONNECTED)
+        self.assertEqual(self.connect.configs[-1]["session_resumption"], {})
 
     def test_waits_for_audio_and_drops_when_audio_stops(self):
         live = self.make(idle_sec=0.4, resume_sec=0.2)

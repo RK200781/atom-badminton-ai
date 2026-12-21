@@ -107,6 +107,12 @@ class Coach:
         if not any(n.kind == KIND_REFILL for n in self._pending):
             self._pending.append(CoachNotice(KIND_REFILL, notice_text("シャトル切れ=補充が必要"), now))
 
+    def reset_user(self) -> None:
+        """利用者が変わった:連続の数と、まだ送っていない結果を消す(シャトルの補充の知らせは残す)。"""
+        self.streak = self.best_streak = 0
+        self._batch = []
+        self._pending = [n for n in self._pending if n.kind != KIND_RESULT]
+
     def reset_batch(self) -> None:
         self._batch = []
 
