@@ -17,8 +17,8 @@
 すぐつなぎ直す(DISCONNECTED の planned=True。安全策への切り替えはしない)。
 長く話しても切れないよう、古い会話は自動で縮める(context window compression)。
 
-StickS3 の音声が届いていないときはつながない(Gemini は何も届かないと約 120 秒で切ってくるため)。
-音声が GEMINI_LIVE_IDLE_SEC 秒届かなければ自分から切り、IDLE のイベントを出して音声が戻るのを待つ。
+StickS3 の音声が GEMINI_LIVE_KEEPALIVE_SEC 秒届かなければ、無音を送ってつながりを保つ(Gemini は何も届かないと約 120 秒で切ってくるため)。
+GEMINI_LIVE_IDLE_SEC を秒数にすると、その秒数音声が届かなければ自分から切り、IDLE のイベントを出して音声が戻るのを待つ(今は使っていない)。
 戻ったら ACTIVE を出してつなぎ直す(知らせはしない。声を送っていないことは画面に出す)。
 
 トランシーバー式(ptt=True。auto_main.py の既定):Gemini の自動の話し始め・話し終わりの判定を切り、
@@ -202,7 +202,7 @@ class GeminiLive:
                  clock=time.monotonic, retry_sec=settings.GEMINI_LIVE_RETRY_SEC,
                  connect_timeout_sec=settings.GEMINI_LIVE_CONNECT_TIMEOUT_SEC,
                  idle_sec=settings.GEMINI_LIVE_IDLE_SEC, resume_sec=settings.GEMINI_LIVE_RESUME_SEC,
-                 ptt: bool = False):
+                 ptt: bool = False, keepalive_sec=settings.GEMINI_LIVE_KEEPALIVE_SEC):
         """idle_sec=None なら、音声が届いているかを見ずにつなぐ(テスト用)。ptt=True ならトランシーバー式。"""
         self.cfg = cfg
         self.ptt = ptt
@@ -215,6 +215,7 @@ class GeminiLive:
         self._retry = tuple(retry_sec) or (1.0,)
         self._connect_timeout = connect_timeout_sec
         self._idle_sec = idle_sec
+        self._keepalive_sec = keepalive_sec     # StickS3 の音声が途切れたら、無音を送ってつながりを保つ
         self._resume_sec = resume_sec
         self._last_audio = None     # 最後に StickS3 の音声を受け取った時刻(clock)
         self._idle_drop = False
@@ -479,6 +480,10 @@ class GeminiLive:
                 reason = self._describe(e)
                 if failures >= 2:
                     self._handle = None     # 続きの番号が原因かもしれないので、次は新しく始める
+            if "already connected" in reason:
+                # 2026-12-22:回線が不安定で前の接続が異常終了(1006)した後、同じ続きの番号でつなぎ直すと、
+                # 「まだ前の接続がある」(1008)と 2 回続けて断られ、つながるまで約 1 分かかった。続きは諦めて新しく始める
+                self._handle = None
             if self._stopping:
                 break
             if self._idle_drop:
@@ -512,6 +517,16 @@ class GeminiLive:
         if not self._stopping:
             log.info("StickS3 の音声が届いたので、Gemini Live につなぎます。")
             self._emit(ACTIVE)
+
+    async def _keepalive(self) -> None:
+        """StickS3 の音声が keepalive_sec 秒届かない間、PC が無音を送る(実時間で。Gemini に切られないように)。"""
+        step = 0.1
+        data = bytes(int(settings.SAMPLE_RATE * step) * 2)
+        while True:
+            await asyncio.sleep(step)
+            q = self._audio_q
+            if q is not None and not self._audio_recent(self._keepalive_sec):
+                self._enqueue(q, data, self._clock())
 
     async def _idle_watch(self) -> None:
         """つながっている間、StickS3 の音声が idle_sec 秒届かなければ切る。"""
@@ -551,6 +566,8 @@ class GeminiLive:
                      asyncio.ensure_future(self._drop_ev.wait())}
             if self._idle_sec is not None:
                 tasks.add(asyncio.ensure_future(self._idle_watch()))
+            if self._keepalive_sec is not None:
+                tasks.add(asyncio.ensure_future(self._keepalive()))
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for t in pending:
                 t.cancel()

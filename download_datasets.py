@@ -33,6 +33,12 @@ LAUNCHER_SIZE = (1280, 720)      # 本番のカメラと同じ大きさに縮小
 LAUNCHER_VALID = {"c-u0-s2", "c-u20-s3", "l15-u10-s3", "r15-u20-s1"}
 LAUNCHER_TEST = {"c-u10-s1", "l15-u20-s2", "r15-u0-s3"}
 
+# デモデイ会場の動画4本(2026-12-21 夕方・12-22 朝、Windows のカメラアプリで撮影)。同じプロジェクトに入っている。
+# 動画ごとに、最後の 1/4 を評価用にする(全部の動画の様子を学習に入れつつ、評価には学習に使っていない時間を使う)
+VENUE_DIR = DATASETS_DIR / "venue"
+VENUE_PREFIXES = ("WIN_20261221_", "WIN_20261222_")
+VENUE_HOLDOUT = 0.25
+
 SPLITS = ["train", "valid", "test"]
 
 # train_yolo.py / predict_yolo.py が参照する datasets/merged/data.yaml の内容
@@ -100,10 +106,10 @@ def _get(url, **kwargs):
     raise RuntimeError("Roboflow からの取得に失敗しました")
 
 
-def download_launcher(api_key):
-    """発射機の動画の画像と枠を raw/ に取得する(取得済みのものは飛ばす)。"""
-    images_dir = LAUNCHER_DIR / "raw" / "images"
-    json_dir = LAUNCHER_DIR / "raw" / "json"
+def download_launcher(api_key, prefixes=(LAUNCHER_PREFIX,), out_dir=LAUNCHER_DIR):
+    """名前が prefixes で始まる画像と枠を out_dir/raw/ に取得する(取得済みのものは飛ばす)。"""
+    images_dir = out_dir / "raw" / "images"
+    json_dir = out_dir / "raw" / "json"
     images_dir.mkdir(parents=True, exist_ok=True)
     json_dir.mkdir(parents=True, exist_ok=True)
 
@@ -119,7 +125,7 @@ def download_launcher(api_key):
         if not page:
             break
         targets.update((x["id"], x["name"]) for x in page
-                       if x["name"].startswith(LAUNCHER_PREFIX))
+                       if x["name"].startswith(tuple(prefixes)))
         offset += len(page)
 
     def fetch(item):
@@ -137,7 +143,7 @@ def download_launcher(api_key):
 
     with ThreadPoolExecutor(12) as pool:
         list(pool.map(fetch, targets.items()))
-    print(f"発射機の動画の画像: {len(targets)} 枚")
+    print(f"{out_dir.name} の画像: {len(targets)} 枚")
 
 
 def _launcher_split(stem):
@@ -147,18 +153,34 @@ def _launcher_split(stem):
     return "test" if condition in LAUNCHER_TEST else "train"
 
 
-def prepare_launcher():
+def _venue_splits():
+    """会場の動画:動画ごとに、最後の VENUE_HOLDOUT を評価用に(動画ごとに valid と test を交互に)。"""
+    videos = {}
+    for json_path in (VENUE_DIR / "raw" / "json").glob("*.json"):
+        video, frame = re.fullmatch(r"(.+?)(?:_mp4)?-(\d+)", json_path.stem).groups()
+        videos.setdefault(video, []).append((int(frame), json_path.stem))
+    split = {}
+    for k, video in enumerate(sorted(videos)):
+        frames = sorted(videos[video])
+        cut = len(frames) - int(round(len(frames) * VENUE_HOLDOUT))
+        for i, (_, stem) in enumerate(frames):
+            split[stem] = "train" if i < cut else ("valid" if k % 2 == 0 else "test")
+    return split
+
+
+def prepare_launcher(out_dir=LAUNCHER_DIR, split_of=None):
     """raw/ から、縮小した画像と YOLO 形式のラベルを train/valid/test に作る。"""
+    split_of = split_of or _launcher_split
     for split in SPLITS:
         for kind in ("images", "labels"):
-            folder = LAUNCHER_DIR / split / kind
+            folder = out_dir / split / kind
             if folder.exists():
                 shutil.rmtree(folder)
             folder.mkdir(parents=True)
 
     def convert(json_path):
         stem = json_path.stem
-        out = LAUNCHER_DIR / _launcher_split(stem)
+        out = out_dir / split_of(stem)
         annotation = json.loads(json_path.read_text(encoding="utf-8")).get("annotation") or {}
         lines = []
         for box in annotation.get("boxes", []):
@@ -170,7 +192,7 @@ def prepare_launcher():
             if x2 <= x1 or y2 <= y1:
                 continue
             lines.append(f"0 {(x1 + x2) / 2:.6f} {(y1 + y2) / 2:.6f} {x2 - x1:.6f} {y2 - y1:.6f}\n")
-        image = cv2.imread(str(LAUNCHER_DIR / "raw" / "images" / f"{stem}.jpg"))
+        image = cv2.imread(str(out_dir / "raw" / "images" / f"{stem}.jpg"))
         if image is None:
             raise RuntimeError(f"画像を読めません: {stem}")
         image = cv2.resize(image, LAUNCHER_SIZE, interpolation=cv2.INTER_AREA)
@@ -180,7 +202,7 @@ def prepare_launcher():
         (out / "labels" / f"{stem}.txt").write_text("".join(lines), encoding="utf-8")
 
     with ThreadPoolExecutor(8) as pool:
-        list(pool.map(convert, sorted((LAUNCHER_DIR / "raw" / "json").glob("*.json"))))
+        list(pool.map(convert, sorted((out_dir / "raw" / "json").glob("*.json"))))
 
 
 def merge_datasets(source_dirs):
@@ -275,7 +297,15 @@ if __name__ == "__main__":
             download_launcher(os.getenv("ROBOFLOW_API_KEY"))
         except Exception as e:
             print(f"[警告] 発射機の動画の画像をダウンロードできませんでした: {type(e).__name__}")
+        try:
+            download_launcher(os.getenv("ROBOFLOW_API_KEY"), VENUE_PREFIXES, VENUE_DIR)
+        except Exception as e:
+            print(f"[警告] 会場の動画の画像をダウンロードできませんでした: {type(e).__name__}")
     if any((LAUNCHER_DIR / "raw" / "json").glob("*.json")):
         prepare_launcher()
         dirs.append(LAUNCHER_DIR)
+    if any((VENUE_DIR / "raw" / "json").glob("*.json")):
+        splits = _venue_splits()
+        prepare_launcher(VENUE_DIR, splits.__getitem__)
+        dirs.append(VENUE_DIR)
     merge_datasets(dirs)

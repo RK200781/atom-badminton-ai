@@ -234,9 +234,12 @@ GEMINI_LIVE_SEND_MAX_PACKETS = 5        # 一度に送る音声のパケット�
 GEMINI_LIVE_AUDIO_QUEUE_MAX = 50        # 送る前に溜められるパケット数(約 1 秒。超えたら古いものから捨てる)
 GEMINI_LIVE_RETRY_SEC = (1.0, 2.0, 5.0, 10.0)   # つなぎ直すまでの待ち時間(失敗が続くほど長く。最後の値を繰り返す)
 GEMINI_LIVE_CONNECT_TIMEOUT_SEC = 10.0
-# StickS3 の音声がこの秒数届かなければ、Gemini Live との接続を自分から切って待つ(**仮の値**)。
-# Gemini は何も届かないと約 120 秒で(予告なしに)切ってくるので、それより短くする。
-GEMINI_LIVE_IDLE_SEC = 60.0
+# StickS3 の音声がこの秒数届かなければ、Gemini Live との接続を自分から切って待つ。None なら切らない。
+# 2026-12-22:ラケットの電源や電波で音声が途切れるたびに切れ、つなぎ直すのに 30 秒以上かかったので、切らないことにした
+GEMINI_LIVE_IDLE_SEC = None
+# 切らない代わりに、StickS3 の音声がこの秒数届かなければ、PC が無音を送ってつながりを保つ
+# (Gemini は何も届かないと約 120 秒で予告なしに切ってくる)。None なら送らない
+GEMINI_LIVE_KEEPALIVE_SEC = 0.5
 # 待っている間、この秒数以内に音声が届いていれば、つなぎ直す
 GEMINI_LIVE_RESUME_SEC = 2.0
 # Gemini の start_launcher を受け付けるのは、StickS3 のマイクで声(区切りの音量以上)が見つかり、

@@ -76,6 +76,23 @@ class DetectorTest(unittest.TestCase):
         regrip = signal(5.0, [(1.0, 500), (3.0, 450)])           # 持ち替え:ピークが 600 未満
         self.assertEqual(run(regrip), [])
 
+    def test_beginner_small_swing(self):
+        """初心者モード:回転が弱くても、加速度が強ければスイング。持ち替え(加速度が弱い)は数えない。"""
+        def feed(beginner, peak, accel):
+            det = SwingDetector()
+            det.beginner = beginner
+            out = []
+            for t, g in signal(3.0, [(1.0, peak)]):
+                e = det.feed(t, g, 1.0 + (accel - 1.0) * g / peak)
+                out += [e] if e else []
+            return out
+        self.assertEqual(feed(False, 404, 6.9), [])             # 通常モードでは数えない
+        [s] = feed(True, 404, 6.9)                               # 2026-12-22 の初心者のスイング
+        self.assertAlmostEqual(s.peak_t, 1.0, delta=0.01)
+        self.assertEqual(feed(True, 430, 2.3), [])              # 持ち替え・向きを変えるだけ
+        self.assertEqual(feed(True, 300, 6.0), [])              # 回転が弱すぎる
+        self.assertEqual(len(feed(True, 1500, 10.0)), 1)
+
     def test_consecutive_swings_and_rebound(self):
         found = run(signal(4.0, [(1.0, 1500), (1.5, 1400), (2.0, 1300)]))     # 0.5 秒おき
         self.assertEqual(len(found), 3)

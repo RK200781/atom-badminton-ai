@@ -23,6 +23,11 @@ runs/shuttlecock_v3/*
 !runs/shuttlecock_v3/weights/
 runs/shuttlecock_v3/weights/*
 !runs/shuttlecock_v3/weights/best.pt
+!runs/shuttlecock_v4/
+runs/shuttlecock_v4/*
+!runs/shuttlecock_v4/weights/
+runs/shuttlecock_v4/weights/*
+!runs/shuttlecock_v4/weights/best.pt
 
 # realtime_pose_detect.py が初回実行時に自動ダウンロードするMediaPipeの
 # Pose Landmarkerモデル(容量が大きく、再ダウンロードで復元できるため)

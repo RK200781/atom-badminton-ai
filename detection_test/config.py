@@ -12,7 +12,7 @@ BASE_DIR = Path(__file__).resolve().parent
 REPO_DIR = BASE_DIR.parent
 
 # ---- 参照するデータ(コピーしない) ----
-YOLO_MODEL_PATH = REPO_DIR / "runs" / "shuttlecock_v3" / "weights" / "best.pt"   # train_yolo.py が作る
+YOLO_MODEL_PATH = REPO_DIR / "runs" / "shuttlecock_v4" / "weights" / "best.pt"   # train_yolo.py が作る
 CALIBRATION_YAML = REPO_DIR / "camera_calibration.yaml"                         # camera.py が参照する
 
 # ---- カメラ(integration/config.py と同じ) ----

@@ -60,7 +60,7 @@
 | ファイル | 作るもの | config.py の名前 |
 |---|---|---|
 | `camera_calibration.yaml` | `calibrate_camera.py` | `CALIBRATION_YAML` |
-| `runs/shuttlecock_v3/weights/best.pt` | `train_yolo.py` | `YOLO_MODEL_PATH` |
+| `runs/shuttlecock_v4/weights/best.pt` | `train_yolo.py` | `YOLO_MODEL_PATH` |
 | `weights/pose_landmarker_lite.task` | 無ければ起動時に自動ダウンロード | `POSE_MODEL_PATH` |
 | `trajectories/`、`person_positions/`(書き込み) | 統合版と単品スクリプト | `SHUTTLE_CSV_DIR`、`PERSON_CSV_DIR` |
 
@@ -543,9 +543,11 @@ Gemini Live の状態だけを大きな日本語と背景の色で出す(`Gemini
   - Gemini 側が約 10 分ごとに接続を切る(GoAway)のは予定どおりなので、続きの番号ですぐつなぎ直す(切り替えない・知らせない)
   - 起動してから(または StickS3 の音声が戻ってから)10 秒つながらなければ「ジェミニにつながりません。声の操作だけ使えます。」と
     1 回知らせる。その後つながったら、10 秒安定してから「接続が戻りました。」
-  - **StickS3 の音声が 60 秒(`GEMINI_LIVE_IDLE_SEC`、仮の値)届かなければ、自分から接続を切って待つ**(Gemini は何も届かないと
-    約 120 秒で予告なしに切ってくるため)。音声が戻ったらつなぎ直す。どちらも知らせない(ラケットを置いていただけなので)。
-    起動したときに StickS3 の音声が届いていなければ、届くまでつながない。画面には「音声待ち」と出る
+  - **StickS3 の音声が途切れても、接続は切らない**。音声が 0.5 秒(`GEMINI_LIVE_KEEPALIVE_SEC`)届かなければ、PC が無音を
+    送ってつながりを保つ(Gemini は何も届かないと約 120 秒で予告なしに切ってくるため)。起動したときも、音声を待たずにつなぐ。
+    2026-12-22 までは、音声が 60 秒届かなければ自分から切っていた(`GEMINI_LIVE_IDLE_SEC`。今は None)が、会場の回線では
+    つなぎ直すのに 30 秒以上かかったのでやめた
+  - 前の接続が異常に切れた後、「続きから」つなぎ直して「前の接続がまだある」(1008)と断られたら、続きをあきらめて新しく始める
 - **知らせの文に「スタート」「ストップ」を入れない**(スピーカーの声をラケットのマイクが拾っても、Whisper が命令と取り違えないように。
   前の文は実際に「ストップ」と判定されていた)。3 つの文がコマンドにならないことはテストで確かめている。
 - **VOICEVOX が使えないとき**(起動していない、`--no-voicevox`)は、代わりに**短い通知音**を鳴らす:
@@ -678,7 +680,9 @@ python integration\learning_report.py --block 10                        # 10 発
 
 - **見つけ方**(しきい値は `config.py`、**すべて仮の値**。下の手順で決める):
   - 400deg/s(`SWING_START_DPS`)以上で始まり、200deg/s(`SWING_END_DPS`)未満が 0.03 秒続いたら終わり
-  - ピークが 600deg/s(`SWING_MIN_PEAK_DPS`)未満なら数えない(構え・持ち替え)。1 秒より長ければ区切る
+  - ピークが 600deg/s(`SWING_MIN_PEAK_DPS`)未満なら数えない(構え・持ち替え)。
+    初心者モードでは、300deg/s で始まり、ピーク 350deg/s 以上かつ加速度 4G 以上の小さいスイングも数える
+    (`BEGINNER_SWING_*`。持ち替えは回転 400deg/s 台でも加速度 2G 前後)。1 秒より長ければ区切る
   - 終わった後 0.3 秒(`SWING_REFRACTORY_SEC`)は次を数えない(振り戻し・跳ね返り)
   - スイングは 0.1 秒ほどで、100Hz では約 10 点しかないので、ピークの時刻は前後 3 点の放物線で求める
   - **頭打ち**:どれかの軸が上限(±2000deg/s、±16G。`IMU_GYRO_LIMIT_DPS`・`IMU_ACCEL_LIMIT_G`。**今のファームウェアの設定が

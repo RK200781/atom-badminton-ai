@@ -160,7 +160,7 @@ from pathlib import Path as _Path
 REPO_DIR = _Path(__file__).resolve().parent.parent
 
 CALIBRATION_YAML = REPO_DIR / "camera_calibration.yaml"                     # calibrate_camera.py が作る
-YOLO_MODEL_PATH = REPO_DIR / "runs" / "shuttlecock_v3" / "weights" / "best.pt"  # train_yolo.py が作る
+YOLO_MODEL_PATH = REPO_DIR / "runs" / "shuttlecock_v4" / "weights" / "best.pt"  # train_yolo.py が作る
 POSE_MODEL_PATH = REPO_DIR / "weights" / "pose_landmarker_lite.task"       # 無ければ自動ダウンロード
 POSE_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
@@ -406,6 +406,12 @@ SWING_START_DPS = 400.0         # これ以上になったらスイングの始�
 SWING_END_DPS = 200.0           # これ未満が SWING_END_HOLD_SEC 続いたら終わり(始まりより低くして途中で切れないように)
 SWING_END_HOLD_SEC = 0.03
 SWING_MIN_PEAK_DPS = 600.0      # ピークがこれ未満なら数えない(構え・持ち替え)
+# 初心者モードでは、ゆっくり当てにいく小さいスイングも数える。2026-12-22 の初心者:回転 404deg/s・加速度 6.9G の
+# スイングが「振らなかった」になっていた。持ち替え・向きを変えるだけの動きは、回転 400deg/s 台でも加速度 1.6〜2.3G なので、
+# 加速度でも区別する(回転が BEGINNER_SWING_MIN_PEAK_DPS 以上、かつ加速度が BEGINNER_SWING_MIN_ACCEL_G 以上)
+BEGINNER_SWING_START_DPS = 300.0
+BEGINNER_SWING_MIN_PEAK_DPS = 350.0
+BEGINNER_SWING_MIN_ACCEL_G = 4.0
 SWING_MAX_SEC = 1.0             # これより長ければ、そこで区切る
 SWING_REFRACTORY_SEC = 0.3      # 終わった後この秒数は次を数えない(跳ね返り・振り戻し)
 SWING_MAX_GAP_SEC = 0.1         # スイングの途中で IMU がこの秒数届かなければ、そこで終わりにする

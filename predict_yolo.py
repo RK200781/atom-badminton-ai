@@ -5,9 +5,9 @@ from ultralytics import YOLO
 BASE_DIR = Path(__file__).resolve().parent
 
 # 学習済みモデルを読み込む
-# shuttlecock_v3: adwproj + pradyumna + 自前撮影データ(experiment)+ 発射機の動画の画像
+# shuttlecock_v4: adwproj + pradyumna + 自前撮影データ(experiment)+ 発射機の動画の画像 + デモデイ会場の動画4本
 # (launcher27)を統合した datasets/merged で学習したモデル。
-model = YOLO(BASE_DIR / "runs/shuttlecock_v3/weights/best.pt")
+model = YOLO(BASE_DIR / "runs/shuttlecock_v4/weights/best.pt")
 
 # project は絶対パスで指定する。
 # ultralytics は project が相対パスだと settings.json の runs_dir(既に .../runs) の

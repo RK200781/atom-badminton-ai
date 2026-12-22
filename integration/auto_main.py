@@ -1086,6 +1086,7 @@ def main(argv=None) -> int:
                         imu_sync = swing_mon = None
                 if swing_mon is not None:
                     try:
+                        swing_mon.detector.beginner = controller.beginner is True
                         swings, matches = swing_mon.update(time.monotonic())
                         if plog is not None:
                             for ev in swings:

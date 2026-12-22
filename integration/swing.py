@@ -12,7 +12,7 @@
 
 見つけ方(しきい値は config.py。**すべて仮の値**):
     角速度の大きさ(gyro_mag)が SWING_START_DPS 以上で始まり、SWING_END_DPS 未満が SWING_END_HOLD_SEC 続いたら終わり。
-    ピークが SWING_MIN_PEAK_DPS 未満なら数えない。SWING_MAX_SEC より長ければ区切る。
+    ピークが SWING_MIN_PEAK_DPS 未満なら数えない(初心者モードでは BEGINNER_SWING_* の小さいスイングも数える)。SWING_MAX_SEC より長ければ区切る。
     終わった後 SWING_REFRACTORY_SEC は次を数えない。
     スイングは 0.1 秒ほどで、100Hz では約 10 点しかないので、ピークの時刻は前後 3 点の放物線で求める
     (頭打ちのときは、上限の近くの点の真ん中)。
@@ -36,6 +36,9 @@ class SwingConfig:
     end_dps: float = config.SWING_END_DPS
     end_hold_sec: float = config.SWING_END_HOLD_SEC
     min_peak_dps: float = config.SWING_MIN_PEAK_DPS
+    beginner_start_dps: float = config.BEGINNER_SWING_START_DPS
+    beginner_min_peak_dps: float = config.BEGINNER_SWING_MIN_PEAK_DPS
+    beginner_min_accel_g: float = config.BEGINNER_SWING_MIN_ACCEL_G
     max_sec: float = config.SWING_MAX_SEC
     refractory_sec: float = config.SWING_REFRACTORY_SEC
     max_gap_sec: float = config.SWING_MAX_GAP_SEC
@@ -83,6 +86,7 @@ class SwingDetector:
     def __init__(self, cfg: SwingConfig = None):
         self.cfg = cfg or SwingConfig()
         self.count = 0
+        self.beginner = False       # 初心者モード:小さいスイングも数える(呼ぶ側が合わせる)
         self._active = False
         self._refractory_until = None
         self._last_t = None
@@ -117,7 +121,7 @@ class SwingDetector:
         if not self._active:
             if self._refractory_until is not None and t < self._refractory_until:
                 return done
-            if gyro_mag < c.start_dps:
+            if gyro_mag < (c.beginner_start_dps if self.beginner else c.start_dps):
                 return done
             self._active = True
             self._reset_swing()
@@ -147,7 +151,9 @@ class SwingDetector:
         self._active = False
         pts = [p for p in self._points if p[0] <= end_t] or self._points
         peak = max(g for _, g in pts)
-        if peak < self.cfg.min_peak_dps:
+        c = self.cfg
+        small = self.beginner and peak >= c.beginner_min_peak_dps and self._peak_accel >= c.beginner_min_accel_g
+        if peak < c.min_peak_dps and not small:
             return None
         self._refractory_until = end_t + self.cfg.refractory_sec
         self.count += 1

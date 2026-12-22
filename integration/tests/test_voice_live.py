@@ -276,14 +276,14 @@ def content(**kw):
 
 
 class GeminiLiveTest(unittest.TestCase):
-    def make(self, fail_first=0, idle_sec=None, resume_sec=0.2):
+    def make(self, fail_first=0, idle_sec=None, resume_sec=0.2, keepalive_sec=None):
         self.connect = FakeConnect(fail_first)
         self.audio_out = []
         self.interrupted = []
         live = GeminiLive(GeminiConfig(api_key=KEY, live_model="test-live"), connect=self.connect,
                           on_audio_out=lambda d, r: self.audio_out.append((d, r)),
                           on_interrupted=lambda: self.interrupted.append(1), retry_sec=(0.05,),
-                          idle_sec=idle_sec, resume_sec=resume_sec)
+                          idle_sec=idle_sec, resume_sec=resume_sec, keepalive_sec=keepalive_sec)
         live.start()
         self.addCleanup(live.stop)
         self.events = []
@@ -410,6 +410,18 @@ class GeminiLiveTest(unittest.TestCase):
         self.wait_event(live, CONNECTED)
         self.assertFalse(live.send_tool_result(call, True, "止めました"))   # 前の接続の呼び出しには返さない
 
+    def test_already_connected_drops_handle(self):
+        """続きの番号でつなぎ直したら「前の接続がまだある」と断られた:次は続きを使わずに新しく始める。"""
+        live = self.make()
+        self.wait_event(live, CONNECTED)
+        s = self.connect.sessions[0]
+        s.inbox.put(msg(session_resumption_update=SimpleNamespace(resumable=True, new_handle="H7")))
+        self.assertTrue(wait_for(lambda: live._handle == "H7"))
+        s.inbox.put(RuntimeError("1008 None. BidiGenerateContent session is already connected to an existing client"))
+        self.wait_event(live, DISCONNECTED)
+        self.wait_event(live, CONNECTED)
+        self.assertEqual(self.connect.configs[-1]["session_resumption"], {})
+
     def test_connect_failure_retries_and_hides_key(self):
         live = self.make(fail_first=2)
         ev = self.wait_event(live, DISCONNECTED)
@@ -441,6 +453,20 @@ class GeminiLiveTest(unittest.TestCase):
         self.assertTrue(self.wait_event(live, DISCONNECTED).planned)    # 「接続が切れました」と言わない
         self.wait_event(live, CONNECTED)
         self.assertEqual(self.connect.configs[-1]["session_resumption"], {})
+
+    def test_keepalive_sends_silence_while_sticks3_is_quiet(self):
+        """StickS3 の音声が途切れても切らず、PC が無音を送ってつながりを保つ。音声が戻ったらそれを送る。"""
+        live = self.make(keepalive_sec=0.3)
+        self.wait_event(live, CONNECTED)
+        s = self.connect.sessions[0]
+        self.assertTrue(wait_for(lambda: len(s.audio) >= 3))           # 音声が一度も来ていなくても送る
+        self.assertTrue(all(set(a["data"]) == {0} for a in s.audio))
+        n = len(s.audio)
+        for _ in range(10):
+            live.feed_audio(np.full(320, 7, np.int16))
+            time.sleep(0.02)
+        self.assertTrue(wait_for(lambda: any(set(a["data"]) != {0} for a in s.audio[n:])))
+        self.assertEqual(len(self.connect.sessions), 1)
 
     def test_waits_for_audio_and_drops_when_audio_stops(self):
         live = self.make(idle_sec=0.4, resume_sec=0.2)
